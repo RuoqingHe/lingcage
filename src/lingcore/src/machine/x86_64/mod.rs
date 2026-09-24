@@ -445,6 +445,59 @@ mod tests {
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]
     #[test]
+    fn test_unread_console_leaves_vcpu_running() {
+        // A guest writing the console to a pipe left unread still pauses,
+        // resumes and stops.
+        use std::time::Duration;
+
+        use crate::boot::bzimage::tests::bzimage;
+        use crate::console::Output;
+        use crate::console::tests::pipe;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        // Write a byte to the UART in a loop.
+        let program = [
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xb0, 0x78, // mov al, 'x'
+            0xee, // out dx, al
+            0xeb, 0xfb, // jmp back to the mov
+        ];
+        let mut payload = vec![0u8; 0x200];
+        payload.extend_from_slice(&program);
+
+        let image = std::env::temp_dir().join(format!("lingcore-unread-{}", std::process::id()));
+        std::fs::write(&image, bzimage(&payload)).expect("write the kernel image");
+
+        // A small pipe fills sooner.
+        let (_reader, writer, _) = pipe();
+        let output = Output::new(writer).expect("output");
+        let config = Config {
+            vcpus: 1,
+            cmdline: "console=ttyS0".to_string(),
+            // With `Trap` a syscall missed by the allowlists ends the test with
+            // `SIGSYS`.
+            confine: Some(Refusal::Trap),
+            kernel: image.clone(),
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let mut machine = Machine::new(&hv, &config, output.backlog()).expect("assemble the guest");
+        std::fs::remove_file(&image).expect("remove the kernel image");
+
+        machine.start().expect("start the guest");
+        // Guest fills the pipe in about 0.1 s.
+        std::thread::sleep(Duration::from_secs(1));
+        machine.pause().expect("pause the guest");
+        machine.resume().expect("resume the guest");
+        std::thread::sleep(Duration::from_millis(100));
+        machine.pause().expect("pause the guest again");
+        machine.stop().expect("stop the guest");
+        assert_eq!(machine.wait().expect("wait"), VmExit::Interrupted);
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
     fn test_channel_sockets_go_with_machine() {
         // Sockets of the channel go with the machine, or with its refusal.
         use std::os::unix::net::UnixListener;

@@ -20,6 +20,8 @@
 ))]
 pub mod boot;
 #[cfg(feature = "devices")]
+pub mod console;
+#[cfg(feature = "devices")]
 pub mod devices;
 #[cfg(feature = "hv")]
 pub mod hv;
