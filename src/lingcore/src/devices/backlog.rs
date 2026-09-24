@@ -73,11 +73,13 @@ impl Write for Backlog {
             state.dropped += buf.len() as u64;
             return Ok(buf.len());
         }
-        // Past `BACKLOG` the oldest bytes are dropped.
+        // Past `BACKLOG` the oldest bytes are dropped. Copy only the suffix
+        // which fits, so a large write does not allocate for the whole input.
         let was_empty = state.bytes.is_empty();
-        state.bytes.extend(buf);
-        let over = state.bytes.len().saturating_sub(BACKLOG);
-        state.bytes.drain(..over);
+        let over = (state.bytes.len() + buf.len()).saturating_sub(BACKLOG);
+        let old = over.min(state.bytes.len());
+        state.bytes.drain(..old);
+        state.bytes.extend(&buf[over - old..]);
         state.dropped += over as u64;
         if was_empty {
             inner.ready.notify_one();
@@ -235,13 +237,15 @@ fn write_kept(inner: &Inner, mut sink: impl Write) {
         if state.ended {
             break;
         }
-        if let Err(err) = written {
-            state.dropped += count as u64;
+        if let Err((written, err)) = written {
+            state.dropped += (count - written) as u64;
             // Sink marked `O_NONBLOCK` refuses a chunk while it is full.
             if err.kind() == io::ErrorKind::WouldBlock {
                 chunk.clear();
                 continue;
             }
+            state.dropped += state.bytes.len() as u64;
+            state.bytes.clear();
             state.failed = Some(err);
             state.ended = true;
             break;
@@ -255,33 +259,34 @@ fn write_kept(inner: &Inner, mut sink: impl Write) {
     inner.ready.notify_one();
 }
 
-/// Write `bytes` to `sink` and flush it.
-fn write_chunk(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    sink.write_all(bytes)?;
-    sink.flush()
+/// Write `bytes` to `sink` and flush it, tracking the prefix actually written.
+fn write_chunk(sink: &mut impl Write, bytes: &[u8]) -> Result<usize, (usize, io::Error)> {
+    let mut written = 0;
+    while written < bytes.len() {
+        match sink.write(&bytes[written..]) {
+            Ok(0) => return Err((written, io::ErrorKind::WriteZero.into())),
+            Ok(count) => written += count,
+            Err(err) => return Err((written, err)),
+        }
+    }
+    match sink.flush() {
+        Ok(()) => Ok(written),
+        Err(err) => Err((written, err)),
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::File;
     use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::fd::{AsRawFd, RawFd};
     use std::time::{Duration, Instant};
 
     use crate::devices::backlog::*;
 
     /// Returns both ends of a pipe and the count of bytes it takes.
     pub(crate) fn pipe() -> (File, File, usize) {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` is a valid array of two descriptors.
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        // SAFETY: both descriptors were just opened and have no other owner.
-        let (reader, writer) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
-        // The kernel rounds the size up to a page.
-        // SAFETY: `fcntl` takes a descriptor, a command and a size.
-        let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        assert!(size >= 4096, "pipe size {size}");
-        (reader, writer, size as usize)
+        crate::test_utils::pipe()
     }
 
     /// Returns `true` if `fd` is readable at once.
@@ -349,6 +354,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_large_write_keeps_suffix_and_capacity() {
+        // A large write keeps its suffix without growing the backlog past it.
+        use std::sync::mpsc;
+
+        struct HoldSink(mpsc::Receiver<()>);
+
+        impl Write for HoldSink {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_reader, _writer, _) = pipe();
+        let (_release_tx, release_rx) = mpsc::channel();
+        let mut output = Output::new(HoldSink(release_rx)).expect("output");
+        output
+            .backlog()
+            .write_all(b"x")
+            .expect("write the sentinel");
+        wait_until(&output, |state| state.taken == 1);
+        let mut bytes = vec![0u8; 4 * BACKLOG];
+        bytes.push(1);
+        output.backlog().write_all(&bytes).expect("write");
+        let state = output.inner.state.lock().unwrap();
+        assert_eq!(state.bytes.len(), BACKLOG);
+        assert!(state.bytes.capacity() <= BACKLOG + CHUNK);
+        assert_eq!(state.dropped, (3 * BACKLOG + 1) as u64);
+        assert_eq!(state.bytes.front(), Some(&0));
+        assert_eq!(state.bytes.back(), Some(&1));
+        drop(state);
+        output.shutdown_with_timeout(Duration::ZERO);
+        let _ = _release_tx.send(());
+    }
+
+    #[test]
     fn test_shutdown_drains_writable_file() {
         // Normal shutdown writes the last line to a writable regular file.
         let at = std::env::temp_dir().join(format!("lc-output-drain-{}", std::process::id()));
@@ -361,11 +406,111 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_shutdown_counts_unwritten_after_failure() {
+        // A permanent failure also drops and counts the remaining queue.
+        struct FailSink;
+
+        impl Write for FailSink {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut output = Output::new(FailSink).expect("output");
+        output
+            .backlog()
+            .write_all(&vec![1u8; 16 * 1024])
+            .expect("write");
+        wait_until(&output, |state| state.ended);
+        output.shutdown();
+        assert_eq!(output.inner.state.lock().unwrap().dropped, 16 * 1024);
+    }
+
+    #[test]
+    fn test_drain_failure_counts_unwritten() {
+        // A permanent error during drain also counts the remaining queue.
+        use std::sync::mpsc;
+
+        struct GateSink {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Write for GateSink {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.started.send(()).unwrap();
+                self.release.recv().unwrap();
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut output = Output::new(GateSink {
+            started: started_tx,
+            release: release_rx,
+        })
+        .expect("output");
+        output
+            .backlog()
+            .write_all(&vec![1u8; 16 * 1024])
+            .expect("write");
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let inner = Arc::clone(&output.inner);
+        let waiter = std::thread::spawn(move || output.shutdown());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !inner.state.lock().unwrap().draining {
+            assert!(Instant::now() < deadline, "shutdown did not start draining");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release_tx.send(()).unwrap();
+        waiter.join().expect("join shutdown");
+        let state = inner.state.lock().unwrap();
+        assert_eq!(state.dropped, 16 * 1024);
+        assert!(state.bytes.is_empty());
+    }
+
+    #[test]
     fn test_shutdown_with_max_duration() {
         // A duration overflow leaves no deadline and does not panic.
         let mut output = Output::new(io::sink()).expect("output");
         output.shutdown_with_timeout(Duration::MAX);
         assert!(output.inner.state.lock().unwrap().finished);
+    }
+
+    #[test]
+    fn test_partial_write_counts_unwritten() {
+        // Only the unwritten suffix of a failed chunk is counted as dropped.
+        struct PartialSink(usize);
+
+        impl Write for PartialSink {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    self.0 = 4;
+                    Ok(4)
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut output = Output::new(PartialSink(0)).expect("output");
+        output.backlog().write_all(b"0123456789").expect("write");
+        wait_until(&output, |state| state.ended);
+        output.shutdown();
+        assert_eq!(output.inner.state.lock().unwrap().dropped, 6);
     }
 
     #[test]
@@ -437,7 +582,7 @@ pub(crate) mod tests {
         impl Write for Sink {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
                 self.started.send(()).unwrap();
-                self.release.recv().unwrap();
+                let _ = self.release.recv();
                 Ok(0)
             }
 
@@ -464,7 +609,7 @@ pub(crate) mod tests {
         };
         let mut output = Output::new_with_close(sink, move || {
             closed.fetch_add(1, Ordering::SeqCst);
-            release_tx.send(()).unwrap();
+            let _ = release_tx.send(());
         })
         .expect("output");
         output.backlog().write_all(b"block").expect("write");

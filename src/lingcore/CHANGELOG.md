@@ -42,6 +42,8 @@
   stderr does not take at once.
 - \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Add `Output::new_with_close` and
   `Output::shutdown`: let a caller wake and stop the writer explicitly.
+- \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Bound Backlog memory: keep at most 64 KiB
+  of pending output and count all unsent bytes after permanent errors.
 
 ### Changed
 
