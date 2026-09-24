@@ -36,10 +36,12 @@
   dropped, so a thread whose allowlist refuses stat and unlink can drop the endpoint.
 - \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Add backlog of console output:
   `devices::backlog::Backlog` keeps up to 64 KiB of console output a reader does not take, dropping
-  the oldest bytes past that, and the writer thread of `Output` writes it to any `Write`.
+  the oldest bytes past that, and the writer thread of `Output` writes it to any direct `Write`.
 - \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Add `logging::stop_waiting` and
   `logging::write_stderr`: once `stop_waiting` is called, the logger and `write_stderr` drop a line
   stderr does not take at once.
+- \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Add `Output::new_with_close` and
+  `Output::shutdown`: let a caller wake and stop the writer explicitly.
 
 ### Changed
 

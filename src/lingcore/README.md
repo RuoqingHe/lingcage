@@ -75,9 +75,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    // Serial output goes to any `Write`; `console()` takes input for the
-    // guest once it is up. Writer thread of `Output` writes to a copy of
-    // stdout, so a full stdout does not stop a vCPU.
+    // Serial output goes to a direct `Write`; `console()` takes input for
+    // the guest once it is up. `Output` owns the backlog, so do not wrap the
+    // sink in `BufWriter`. A full stdout does not stop a vCPU.
     let stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
     let output = Output::new(stdout)?;
     let mut machine = Machine::new(&hv, &config, output.backlog())?;
