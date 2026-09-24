@@ -24,6 +24,8 @@ pub mod devices;
 #[cfg(feature = "hv")]
 pub mod hv;
 pub mod logging;
+#[cfg(all(test, feature = "hv", target_os = "linux"))]
+pub(crate) mod test_utils;
 // Boot tables are of a PC or a device tree, and `KVM_IOEVENTFD` is a
 // Linux interface.
 #[cfg(all(

@@ -14,16 +14,22 @@
 //! lingcore: 0.012345s WARN  [device] lingcore::devices::virtio::mmio: ...
 //! ```
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use log::{LevelFilter, Log, Metadata, Record};
 
-/// Set by `stop_waiting`, read by `write_stderr` before each line.
-static NO_WAIT: AtomicBool = AtomicBool::new(false);
+// Set by `stop_waiting`, read by `write_stderr` before each line.
+thread_local! {
+    static NO_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Serialize the temporary nonblocking change of stderr flags.
+#[cfg(all(feature = "hv", target_os = "linux"))]
+static STDERR_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Sink of the lines.
 enum Sink {
@@ -110,37 +116,45 @@ impl Log for Logger {
 
 /// Stop waiting on stderr, for the lines written at exit. Logger and
 /// `write_stderr` then drop a line stderr does not take at once. Call it after
-/// vCPU threads are joined, since their allowlist refuses `poll`.
+/// vCPU threads are joined, since their allowlist refuses `fcntl`.
 pub fn stop_waiting() {
-    NO_WAIT.store(true, Ordering::SeqCst);
+    NO_WAIT.with(|flag| flag.set(true));
 }
 
 /// Write `line` to stderr, dropping it if the write fails. After
 /// `stop_waiting` a line stderr does not take at once is dropped as well.
 pub fn write_stderr(line: &str) {
-    if NO_WAIT.load(Ordering::SeqCst) && !stderr_takes() {
+    if NO_WAIT.with(Cell::get) {
+        write_once(line.as_bytes());
+    } else {
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+}
+
+/// Write once with `O_NONBLOCK` set, and restore the old flags afterwards.
+#[cfg(all(feature = "hv", target_os = "linux"))]
+fn write_once(bytes: &[u8]) {
+    let _guard = STDERR_WRITE_LOCK.lock().unwrap();
+    let fd = libc::STDERR_FILENO;
+    // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
         return;
     }
-    let _ = io::stderr().write_all(line.as_bytes());
+    // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return;
+    }
+    // SAFETY: `bytes` is valid for reads of `bytes.len()` bytes.
+    let _ = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
 }
 
-/// Returns `true` if stderr takes bytes at once.
-#[cfg(all(feature = "hv", target_os = "linux"))]
-fn stderr_takes() -> bool {
-    let mut polled = libc::pollfd {
-        fd: libc::STDERR_FILENO,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: `polled` is one valid pollfd.
-    let ready = unsafe { libc::poll(&mut polled, 1, 0) };
-    ready == 1
-}
-
-/// Returns `true` off Linux or in a build without `hv`.
+/// Fall back to the ordinary blocking write on non-Linux hosts.
 #[cfg(not(all(feature = "hv", target_os = "linux")))]
-fn stderr_takes() -> bool {
-    true
+fn write_once(bytes: &[u8]) {
+    let _ = io::stderr().write_all(bytes);
 }
 
 /// Returns level for `verbosity` counts of `-v`, warnings alone with
@@ -235,5 +249,57 @@ mod tests {
         std::fs::remove_file(&path).expect("remove the log");
         assert_eq!(text.lines().count(), 1, "log: {text}");
         assert!(text.ends_with(" t: kept\n"), "log: {text}");
+    }
+
+    #[cfg(all(feature = "hv", target_os = "linux"))]
+    #[test]
+    fn test_write_stderr_no_wait() {
+        // A full stderr does not block the exit write, and flags are restored.
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        struct Restore(libc::c_int);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: `original` is an owned descriptor returned by `dup`.
+                let _ = unsafe { libc::dup2(self.0, libc::STDERR_FILENO) };
+                // SAFETY: `original` is an owned descriptor returned by `dup`.
+                let _ = unsafe { libc::close(self.0) };
+            }
+        }
+
+        let (_reader, mut writer, _) = crate::test_utils::pipe();
+        // SAFETY: `writer` is a valid pipe descriptor.
+        let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 8192) };
+        assert!(size >= 8192);
+        writer
+            .write_all(&vec![1u8; 4096])
+            .expect("fill half of the pipe");
+        // SAFETY: `dup` duplicates the current stderr descriptor.
+        let original = unsafe { libc::dup(libc::STDERR_FILENO) };
+        assert!(original >= 0);
+        let _restore = Restore(original);
+        // SAFETY: `dup2` replaces stderr with the pipe writer.
+        let rc = unsafe { libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) };
+        assert_eq!(rc, libc::STDERR_FILENO);
+        stop_waiting();
+        let began = Instant::now();
+        write_stderr(&"x".repeat(8192));
+        assert!(began.elapsed() < Duration::from_millis(100));
+        // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+        let flags = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        NO_WAIT.with(|flag| flag.set(false));
+    }
+
+    #[test]
+    fn test_stop_waiting_is_thread_local() {
+        // The exit policy does not affect another thread's logger.
+        stop_waiting();
+        let other = std::thread::spawn(|| NO_WAIT.with(Cell::get));
+        assert!(!other.join().unwrap());
+        assert!(NO_WAIT.with(Cell::get));
+        NO_WAIT.with(|flag| flag.set(false));
     }
 }

@@ -1580,6 +1580,9 @@ impl<H: Hypervisor> Machine<H> {
                 devices = ended;
             }
         }
+        // All guest threads are joined, so exit lines may drop instead of
+        // blocking on a full stderr.
+        crate::logging::stop_waiting();
         // Counts are read once no thread serves the devices, the lock is
         // free and each count is final.
         if log::log_enabled!(log::Level::Debug) {
