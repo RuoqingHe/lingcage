@@ -30,7 +30,7 @@ mod imp {
     use lingcore::hv::backend::kvm::hypervisor::KvmHv;
     use lingcore::hv::os::linux::waiting::Waiting;
     use lingcore::hv::vcpu::VmExit;
-    use lingcore::logging::{Logger, level_of};
+    use lingcore::logging::{Logger, level_of, stop_waiting, write_stderr};
     use lingcore::machine::snapshot::Snapshot;
     use lingcore::machine::{
         Channel, Config, Disk, Link, Machine, MetadataConfig, Network, Ports, Rate, Share, control,
@@ -407,14 +407,14 @@ mod imp {
     /// Print the error and its chain of causes. Usage error is followed by
     /// the usage text.
     fn report(error: &CliError) {
-        eprintln!("lingcore: {error}");
+        write_stderr(&format!("lingcore: {error}\n"));
         if let CliError::Usage { usage, .. } = error {
-            eprint!("{usage}");
+            write_stderr(usage);
             return;
         }
         let mut cause = std::error::Error::source(error);
         while let Some(source) = cause {
-            eprintln!("  caused by: {source}");
+            write_stderr(&format!("  caused by: {source}\n"));
             cause = source.source();
         }
     }
@@ -1012,6 +1012,8 @@ mod imp {
             terminal.is_tty(),
         );
         let ended = drive(&mut machine, orders.as_ref(), &mut input, &signals, timeout);
+        // Lines written from here do not wait on an unread stderr.
+        stop_waiting();
         drop(terminal);
         let ended = ended?;
         if let Some(code) = signalled() {
@@ -1019,7 +1021,10 @@ mod imp {
         }
         let Some(exit) = ended else {
             let within = timeout.expect("a deadline ran out");
-            eprintln!("lingcore: guest stopped after {} seconds", within.as_secs());
+            write_stderr(&format!(
+                "lingcore: guest stopped after {} seconds\n",
+                within.as_secs()
+            ));
             return Ok(EXIT_TIMEOUT);
         };
         if ESCAPED.load(Ordering::SeqCst) {
@@ -1033,11 +1038,11 @@ mod imp {
         match exit {
             VmExit::Shutdown => 0,
             VmExit::Reboot => {
-                eprintln!("lingcore: guest asked for a reboot");
+                write_stderr("lingcore: guest asked for a reboot\n");
                 EXIT_REBOOT
             }
             other => {
-                eprintln!("lingcore: guest stopped on {other:?}");
+                write_stderr(&format!("lingcore: guest stopped on {other:?}\n"));
                 EXIT_FAILURE
             }
         }

@@ -17,9 +17,13 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use log::{LevelFilter, Log, Metadata, Record};
+
+/// Set by `stop_waiting`, read by `write_stderr` before each line.
+static NO_WAIT: AtomicBool = AtomicBool::new(false);
 
 /// Sink of the lines.
 enum Sink {
@@ -90,7 +94,10 @@ impl Log for Logger {
         }
         let line = self.line(record);
         let _ = match &self.sink {
-            Sink::Stderr => io::stderr().write_all(line.as_bytes()),
+            Sink::Stderr => {
+                write_stderr(&line);
+                Ok(())
+            }
             Sink::File(file) => file
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -99,6 +106,41 @@ impl Log for Logger {
     }
 
     fn flush(&self) {}
+}
+
+/// Stop waiting on stderr, for the lines written at exit. Logger and
+/// `write_stderr` then drop a line stderr does not take at once. Call it after
+/// vCPU threads are joined, since their allowlist refuses `poll`.
+pub fn stop_waiting() {
+    NO_WAIT.store(true, Ordering::SeqCst);
+}
+
+/// Write `line` to stderr, dropping it if the write fails. After
+/// `stop_waiting` a line stderr does not take at once is dropped as well.
+pub fn write_stderr(line: &str) {
+    if NO_WAIT.load(Ordering::SeqCst) && !stderr_takes() {
+        return;
+    }
+    let _ = io::stderr().write_all(line.as_bytes());
+}
+
+/// Returns `true` if stderr takes bytes at once.
+#[cfg(all(feature = "hv", target_os = "linux"))]
+fn stderr_takes() -> bool {
+    let mut polled = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `polled` is one valid pollfd.
+    let ready = unsafe { libc::poll(&mut polled, 1, 0) };
+    ready == 1
+}
+
+/// Returns `true` off Linux or in a build without `hv`.
+#[cfg(not(all(feature = "hv", target_os = "linux")))]
+fn stderr_takes() -> bool {
+    true
 }
 
 /// Returns level for `verbosity` counts of `-v`, warnings alone with

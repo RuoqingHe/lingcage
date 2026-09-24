@@ -37,6 +37,9 @@
 - \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Add backlog of console output:
   `devices::backlog::Backlog` keeps up to 64 KiB of console output a reader does not take, dropping
   the oldest bytes past that, and the writer thread of `Output` writes it to any `Write`.
+- \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Add `logging::stop_waiting` and
+  `logging::write_stderr`: once `stop_waiting` is called, the logger and `write_stderr` drop a line
+  stderr does not take at once.
 
 ### Changed
 
@@ -87,3 +90,6 @@
 - \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Fix vCPU blocked on stdout: console output
   goes through `Output`, so a vCPU no longer waits on an unread stdout, and output to a closed
   stdout is dropped while the guest runs on.
+- \[[#23](https://github.com/lingcage/lingcage/pull/23)\] Fix exit waiting on a full stderr: the CLI
+  calls `logging::stop_waiting` once the guest ended, so its exit lines no longer wait on an unread
+  stderr.
