@@ -34,6 +34,11 @@
 - \[[#21](https://github.com/lingcage/lingcage/pull/21)\] Add `Sockets::take_file` and
   `Named::take_files`: the socket files come out of the endpoint as `SocketFile`, removed when
   dropped, so a thread whose allowlist refuses stat and unlink can drop the endpoint.
+- \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Add backlog of console output:
+  `console::Backlog` keeps up to 64 KiB of console output a reader does not take, dropping the
+  oldest bytes past that, and the writer thread of `Output` writes it to any direct `Write`.
+- \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Add `Output::new_with_wake`: a callback
+  wakes a writer still blocked on its sink once drop times out, releasing the writer and the sink.
 
 ### Changed
 
@@ -81,3 +86,6 @@
   the same path.
 - \[[#21](https://github.com/lingcage/lingcage/pull/21)\] Fix context id taken outside the vsock
   range: a guest given an id under 3 or from `u32::MAX` up is refused with `Error::ContextId`.
+- \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Fix vCPU blocked on stdout: console output
+  goes through `Output`, so a vCPU no longer waits on an unread stdout, and output to a closed
+  stdout is dropped while the guest runs on.

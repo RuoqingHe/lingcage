@@ -16,12 +16,13 @@
 ))]
 mod imp {
     use std::fs::File;
-    use std::io::{self, BufReader, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::io::{self, BufReader};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::{Duration, Instant};
 
+    use lingcore::console::Output;
     use lingcore::devices::Receive;
     use lingcore::devices::virtio::console::Reach;
     use lingcore::devices::virtio::net::stack::StackConfig;
@@ -762,23 +763,6 @@ mod imp {
         Ok(())
     }
 
-    /// Console sink writing guest output to stdout right away. Stdout is line
-    /// buffered by default, which would hold back a prompt without newline.
-    struct Sink;
-
-    impl Write for Sink {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let mut out = io::stdout().lock();
-            out.write_all(buf)?;
-            out.flush()?;
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            io::stdout().flush()
-        }
-    }
-
     /// Terminal settings of stdin saved before raw mode, restored on drop.
     /// Holds `None` if stdin is not a terminal.
     struct Terminal(Option<libc::termios>);
@@ -993,13 +977,17 @@ mod imp {
         let control = parsed.value("control").map(PathBuf::from);
         let restore = parsed.value("restore").map(PathBuf::from);
         let hv = KvmHv::new().map_err(lingcore::machine::Error::from)?;
+        // Writer thread gets a copy of stdout, so it does not hold the lock of
+        // `io::stdout()` while it waits.
+        let stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+        let output = Output::new(stdout)?;
         let mut machine = match &restore {
             // A guest laid over a captured one shares pages of the image
             // until it writes to them.
             Some(from) => {
                 let image = File::open(from.join(control::MEMORY))
                     .map_err(|_| lingcore::machine::Error::Snapshot)?;
-                let mut machine = Machine::cloned(&hv, &config, Sink, &image)?;
+                let mut machine = Machine::cloned(&hv, &config, output.backlog(), &image)?;
                 let document = File::open(from.join(control::DOCUMENT))
                     .map_err(|_| lingcore::machine::Error::Snapshot)?;
                 // The parser reads the document field by field, so a plain
@@ -1008,7 +996,7 @@ mod imp {
                 machine.restore(&taken)?;
                 machine
             }
-            None => Machine::new(&hv, &config, Sink)?,
+            None => Machine::new(&hv, &config, output.backlog())?,
         };
         let orders = match &control {
             Some(at) => Some(control::listen(at).map_err(lingcore::machine::Error::Network)?),
