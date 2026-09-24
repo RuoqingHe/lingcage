@@ -53,6 +53,9 @@ Following program boots the guest, captures it after it is paused, and starts a 
 capture:
 
 ```rust
+use std::os::fd::AsFd;
+
+use lingcore::devices::backlog::Output;
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
 use lingcore::machine::snapshot::Snapshot;
 use lingcore::machine::{Config, Machine};
@@ -73,8 +76,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Serial output goes to any `Write`; `console()` takes input for the
-    // guest once it is up.
-    let mut machine = Machine::new(&hv, &config, std::io::stdout())?;
+    // guest once it is up. Writer thread of `Output` writes to a copy of
+    // stdout, so a full stdout does not stop a vCPU.
+    let stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+    let output = Output::new(stdout)?;
+    let mut machine = Machine::new(&hv, &config, output.backlog())?;
     machine.start()?;
 
     // A paused guest is captured in two parts: the registers, interrupt
@@ -89,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A clone maps the RAM file copy-on-write and continues from the capture.
     let snapshot = Snapshot::read_from(&mut std::fs::File::open("guest.json")?)?;
     let template = std::fs::File::open("guest.mem")?;
-    let mut clone = Machine::cloned(&hv, &config, std::io::stdout(), &template)?;
+    let mut clone = Machine::cloned(&hv, &config, output.backlog(), &template)?;
     clone.restore(&snapshot)?;
     clone.start()?;
     clone.wait()?;
