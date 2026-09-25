@@ -23,7 +23,7 @@ lingcore = { path = "src/lingcore", version = "0.2.0" }
 linux-loader = { version = "0.14.0", default-features = false, features = [
   "bzimage",
 ] }
-log = "0.4.29"
+log = { version = "0.4.29", features = ["std"] }
 seccompiler = "0.5.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"

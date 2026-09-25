@@ -39,6 +39,9 @@
   oldest bytes past that, and the writer thread of `Output` writes it to any direct `Write`.
 - \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Add `Output::new_with_wake`: a callback
   wakes a writer still blocked on its sink once drop times out, releasing the writer and the sink.
+- \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Add `logging::no_wait` and `write_stderr`:
+  lines under `no_wait` write without waiting on a full pipe, socket or terminal, dropping what does
+  not fit at once.
 
 ### Changed
 
@@ -89,3 +92,6 @@
 - \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Fix vCPU blocked on stdout: console output
   goes through `Output`, so a vCPU no longer waits on an unread stdout, and output to a closed
   stdout is dropped while the guest runs on.
+- \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Fix diagnostics blocking on a full stderr:
+  the exit path, device, console-log and CLI holding threads log under `no_wait`, dropping lines a
+  full sink cannot take at once instead of stalling `--timeout`.

@@ -30,7 +30,7 @@ mod imp {
     use lingcore::hv::backend::kvm::hypervisor::KvmHv;
     use lingcore::hv::os::linux::waiting::Waiting;
     use lingcore::hv::vcpu::VmExit;
-    use lingcore::logging::{Logger, level_of};
+    use lingcore::logging::{Logger, level_of, no_wait, write_stderr};
     use lingcore::machine::snapshot::Snapshot;
     use lingcore::machine::{
         Channel, Config, Disk, Link, Machine, MetadataConfig, Network, Ports, Rate, Share, control,
@@ -395,7 +395,11 @@ mod imp {
 
     /// Parse, boot and report errors, returns the process exit code.
     pub(crate) fn run(args: &[String]) -> i32 {
-        match cli(args) {
+        let outcome = cli(args);
+        // Guest threads have ended, or none started, so exit lines do not
+        // wait on an unread stderr.
+        let _exit = no_wait();
+        match outcome {
             Ok(code) => code,
             Err(error) => {
                 report(&error);
@@ -407,14 +411,14 @@ mod imp {
     /// Print the error and its chain of causes. Usage error is followed by
     /// the usage text.
     fn report(error: &CliError) {
-        eprintln!("lingcore: {error}");
+        write_stderr(&format!("lingcore: {error}\n"));
         if let CliError::Usage { usage, .. } = error {
-            eprint!("{usage}");
+            write_stderr(usage);
             return;
         }
         let mut cause = std::error::Error::source(error);
         while let Some(source) = cause {
-            eprintln!("  caused by: {source}");
+            write_stderr(&format!("  caused by: {source}\n"));
             cause = source.source();
         }
     }
@@ -1012,6 +1016,9 @@ mod imp {
             terminal.is_tty(),
         );
         let ended = drive(&mut machine, orders.as_ref(), &mut input, &signals, timeout);
+        // Guest threads have ended, so exit lines do not wait on stderr.
+        let _exit = no_wait();
+        drop(output);
         drop(terminal);
         let ended = ended?;
         if let Some(code) = signalled() {
@@ -1019,7 +1026,10 @@ mod imp {
         }
         let Some(exit) = ended else {
             let within = timeout.expect("a deadline ran out");
-            eprintln!("lingcore: guest stopped after {} seconds", within.as_secs());
+            write_stderr(&format!(
+                "lingcore: guest stopped after {} seconds\n",
+                within.as_secs()
+            ));
             return Ok(EXIT_TIMEOUT);
         };
         if ESCAPED.load(Ordering::SeqCst) {
@@ -1033,11 +1043,11 @@ mod imp {
         match exit {
             VmExit::Shutdown => 0,
             VmExit::Reboot => {
-                eprintln!("lingcore: guest asked for a reboot");
+                write_stderr("lingcore: guest asked for a reboot\n");
                 EXIT_REBOOT
             }
             other => {
-                eprintln!("lingcore: guest stopped on {other:?}");
+                write_stderr(&format!("lingcore: guest stopped on {other:?}\n"));
                 EXIT_FAILURE
             }
         }
@@ -1053,6 +1063,9 @@ mod imp {
         signals: &OwnedFd,
         timeout: Option<Duration>,
     ) -> Result<Option<VmExit>> {
+        // Holding-thread diagnostics, such as serial input queue-full warnings,
+        // do not stall the timeout loop on a full stderr.
+        let _no_wait = no_wait();
         let deadline = timeout.map(|within| Instant::now() + within);
         let mut waiting = Waiting::new();
         let mut ready = Vec::new();
@@ -1097,12 +1110,14 @@ mod imp {
                 && let Some(signal) = take_signal(signals)
                 && let Err(err) = machine.stop()
             {
-                eprintln!("lingcore: failed to stop the guest on signal {signal}: {err}");
+                write_stderr(&format!(
+                    "lingcore: failed to stop the guest on signal {signal}: {err}\n"
+                ));
             }
             if ready.contains(&INPUT) && input.read() {
                 ESCAPED.store(true, Ordering::SeqCst);
                 if let Err(err) = machine.stop() {
-                    eprintln!("lingcore: failed to stop the guest: {err}");
+                    write_stderr(&format!("lingcore: failed to stop the guest: {err}\n"));
                 }
             }
             // Thread holding the guest serves the orders, so no other thread
@@ -1507,6 +1522,371 @@ mod imp {
         fn test_exit_code_of_errors() {
             assert_eq!(usage_err(String::new()).code(), EXIT_USAGE);
             assert_eq!(CliError::Io(io::Error::other("host")).code(), EXIT_FAILURE);
+        }
+
+        static STDERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// Stderr pointed at a pipe or a terminal, restored on drop.
+        struct FullStderr {
+            reader: File,
+            _writer: File,
+            saved: libc::c_int,
+            size: usize,
+            flags: libc::c_int,
+        }
+
+        impl FullStderr {
+            fn new() -> Self {
+                Self::on_stderr(true)
+            }
+
+            /// Point stderr at a pipe, filled to capacity when `fill` is set.
+            fn on_stderr(fill: bool) -> Self {
+                use std::io::Write as _;
+
+                let mut fds = [0; 2];
+                // SAFETY: `fds` is valid storage for two new pipe descriptors.
+                assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                // SAFETY: both descriptors were returned by `pipe2`.
+                let (reader, mut writer) =
+                    unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+                let filled = if fill {
+                    // SAFETY: `fcntl` takes a descriptor, a command and a size.
+                    let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+                    assert!(size >= 4096);
+                    writer
+                        .write_all(&vec![1u8; size as usize])
+                        .expect("fill pipe");
+                    size as usize
+                } else {
+                    0
+                };
+                Self::redirect(reader, writer, filled)
+            }
+
+            /// Point stderr at a raw pseudo-terminal, read from its master.
+            fn on_pty() -> Self {
+                let (mut master, mut slave) = (-1, -1);
+                // SAFETY: `master` and `slave` are valid output integers.
+                let opened = unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
+                assert_eq!(opened, 0);
+                // SAFETY: both descriptors were returned by `openpty`.
+                let (reader, writer) =
+                    unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+                // SAFETY: all-zero `termios` is valid output storage, and
+                // `writer` is an open terminal.
+                unsafe {
+                    let mut term: libc::termios = std::mem::zeroed();
+                    libc::tcgetattr(writer.as_raw_fd(), &mut term);
+                    term.c_oflag &= !libc::OPOST;
+                    libc::tcsetattr(writer.as_raw_fd(), libc::TCSANOW, &term);
+                }
+                Self::redirect(reader, writer, 0)
+            }
+
+            /// Point stderr at `writer`, keeping the stderr it replaces.
+            fn redirect(reader: File, writer: File, size: usize) -> Self {
+                // SAFETY: `dup` copies the open stderr descriptor.
+                let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+                assert!(saved >= 0);
+                // SAFETY: both descriptors are open; `dup2` replaces stderr.
+                let replaced = unsafe { libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) };
+                assert_eq!(replaced, libc::STDERR_FILENO);
+                // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+                let flags = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL) };
+                FullStderr {
+                    reader,
+                    _writer: writer,
+                    saved,
+                    size,
+                    flags,
+                }
+            }
+
+            /// Empty any filler and read until `expected` arrives on stderr.
+            fn wait_for(&mut self, expected: &str) -> String {
+                use std::io::Read as _;
+
+                self.reader
+                    .read_exact(&mut vec![0u8; self.size])
+                    .expect("empty filler");
+                let mut all = Vec::new();
+                let mut buf = [0u8; 4096];
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let mut polled = libc::pollfd {
+                        fd: self.reader.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `polled` is one valid pollfd.
+                    let ready = unsafe { libc::poll(&mut polled, 1, 50) };
+                    if ready > 0 {
+                        let count = self.reader.read(&mut buf).expect("read stderr");
+                        all.extend_from_slice(&buf[..count]);
+                        let text = String::from_utf8_lossy(&all);
+                        if text.contains(expected) {
+                            return text.into_owned();
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "missing {expected:?} in: {}",
+                        String::from_utf8_lossy(&all)
+                    );
+                }
+            }
+        }
+
+        fn install_test_log() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                Logger::new("test", log::LevelFilter::Debug, None)
+                    .install()
+                    .expect("install logger");
+            });
+        }
+
+        /// Build a minimal x86_64 bzImage spinning at `jmp $`.
+        #[cfg(target_arch = "x86_64")]
+        fn test_bzimage() -> Vec<u8> {
+            let setup = 2 * 512;
+            let mut image = vec![0u8; setup + 512];
+            image[0x1f1] = 1; // setup_sects
+            image[0x202..0x206].copy_from_slice(&0x5372_6448u32.to_le_bytes()); // "HdrS"
+            image[0x206..0x208].copy_from_slice(&0x0206u16.to_le_bytes()); // boot protocol 2.06
+            image[0x211] = 0x01; // LOADED_HIGH
+            image[0x214..0x218].copy_from_slice(&0x10_0000u32.to_le_bytes()); // code32_start
+            image[setup] = 0xeb; // jmp $
+            image[setup + 1] = 0xfe;
+            image
+        }
+
+        impl Drop for FullStderr {
+            fn drop(&mut self) {
+                // SAFETY: restore stderr before closing `saved`.
+                let restored = unsafe { libc::dup2(self.saved, libc::STDERR_FILENO) };
+                assert_eq!(restored, libc::STDERR_FILENO);
+                // SAFETY: `saved` was returned by `dup` and is no longer needed.
+                let closed = unsafe { libc::close(self.saved) };
+                assert_eq!(closed, 0);
+            }
+        }
+
+        #[test]
+        fn test_report_does_not_block_on_full_stderr() {
+            // Reporting a usage error on a full stderr drops the report at
+            // once without blocking or changing flags; a writable stderr
+            // takes the report synchronously.
+            use std::io::Read as _;
+
+            let _serial = STDERR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let mut full = FullStderr::new();
+            let began = Instant::now();
+            let code = run(&["--not-a-flag".to_string()]);
+            assert_eq!(code, EXIT_USAGE);
+            assert!(began.elapsed() < Duration::from_secs(1));
+            // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+            let after = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL) };
+            assert_eq!(after, full.flags);
+            full.reader
+                .read_exact(&mut vec![0u8; full.size])
+                .expect("empty filler");
+            let mut polled = libc::pollfd {
+                fd: full.reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `polled` is one valid pollfd.
+            assert_eq!(unsafe { libc::poll(&mut polled, 1, 0) }, 0);
+            drop(full);
+
+            let mut open = FullStderr::on_stderr(false);
+            assert_eq!(run(&["--not-a-flag".to_string()]), EXIT_USAGE);
+            open.wait_for("usage: lingcore");
+        }
+
+        #[test]
+        fn test_report_reaches_terminal() {
+            // A usage error reaches a terminal stderr, which takes `no_wait`
+            // lines while it has room.
+            let _serial = STDERR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let mut pty = FullStderr::on_pty();
+            assert_eq!(run(&["--not-a-flag".to_string()]), EXIT_USAGE);
+            pty.wait_for("usage: lingcore");
+        }
+
+        #[test]
+        fn test_redirected_stderr_takes_nowait_lines() {
+            // A stderr logger writes both normal and `no_wait` lines to the
+            // current stderr after `dup2` redirects it.
+            use std::io::Read as _;
+
+            use log::Log as _;
+
+            let _serial = STDERR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let logger = Logger::new("test", log::LevelFilter::Debug, None);
+            let mut open = FullStderr::on_stderr(false);
+            logger.log(
+                &log::Record::builder()
+                    .args(format_args!("normal"))
+                    .level(log::Level::Warn)
+                    .target("t")
+                    .build(),
+            );
+            {
+                let _exit = no_wait();
+                logger.log(
+                    &log::Record::builder()
+                        .args(format_args!("nowait"))
+                        .level(log::Level::Warn)
+                        .target("t")
+                        .build(),
+                );
+            }
+            let mut text = [0u8; 512];
+            let count = open.reader.read(&mut text).expect("read redirected stderr");
+            let said = std::str::from_utf8(&text[..count]).expect("utf8");
+            assert!(said.contains(" t: normal\n"), "stderr got: {said}");
+            assert!(said.contains(" t: nowait\n"), "stderr got: {said}");
+        }
+
+        #[test]
+        fn test_output_drop_releases_on_full_stderr() {
+            // Dropping an output failed on `/dev/full` returns at once on a
+            // full stderr without changing flags, and reports the error to
+            // a writable stderr.
+            use std::io::Write as _;
+
+            let _serial = STDERR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            install_test_log();
+            let failed_output = || {
+                let dev = File::options()
+                    .write(true)
+                    .open("/dev/full")
+                    .expect("open /dev/full");
+                let output = Output::new(dev).expect("output");
+                output.backlog().write_all(b"lost").expect("write");
+                output
+            };
+            let full = FullStderr::new();
+            let began = Instant::now();
+            drop(failed_output());
+            assert!(began.elapsed() < Duration::from_millis(500));
+            // SAFETY: `fcntl` takes a descriptor, not a pointer argument.
+            let after = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL) };
+            assert_eq!(after, full.flags);
+            drop(full);
+
+            let mut open = FullStderr::on_stderr(false);
+            drop(failed_output());
+            open.wait_for("write failed");
+        }
+
+        #[test]
+        fn test_stuck_stdout_still_warns_on_drop() {
+            // Dropping an output whose writer is stuck on a full stdout pipe
+            // still reports the dropped bytes to a writable stderr.
+            use std::io::Write as _;
+
+            let _serial = STDERR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let mut full = FullStderr::on_stderr(false);
+            install_test_log();
+            let mut fds = [0; 2];
+            // SAFETY: `fds` is valid storage for two new pipe descriptors.
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: both descriptors were returned by `pipe2`.
+            let (_reader, mut writer) =
+                unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+            // SAFETY: `fcntl` takes a descriptor, a command and a size.
+            let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+            assert!(size >= 4096);
+            writer
+                .write_all(&vec![1u8; size as usize])
+                .expect("fill stdout");
+            let output = Output::new(writer).expect("output");
+            output
+                .backlog()
+                .write_all(&[b'x'; 8192])
+                .expect("write console");
+            std::thread::sleep(Duration::from_millis(50));
+            drop(output);
+            full.wait_for("bytes of console output dropped");
+        }
+
+        #[test]
+        fn test_failed_install_reclaims_logger() {
+            // A second `install` drops the refused logger, closing both its
+            // file and prepared exit clone so the reader sees EOF.
+            use std::io::Read as _;
+            use std::os::fd::OwnedFd;
+            use std::os::unix::net::UnixStream;
+
+            install_test_log();
+            let (mut reading, writing) = UnixStream::pair().expect("socket pair");
+            let file = File::from(OwnedFd::from(writing));
+            let refused = Logger::new("x", log::LevelFilter::Warn, Some(file)).install();
+            assert!(refused.is_err());
+            let mut buf = [0u8; 1];
+            assert_eq!(reading.read(&mut buf).expect("read EOF"), 0);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn test_console_log_frees_next_vm() {
+            // With the built-in logger, a console diagnostic on a full old
+            // stderr pipe does not block starting the next VM after stderr
+            // is redirected, even while the old pipe stays full and unread.
+            use std::io::{Read as _, Write as _};
+            use std::sync::mpsc;
+
+            let _serial = STDERR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            install_test_log();
+            let mut old = FullStderr::new();
+            let full_dev = File::options()
+                .write(true)
+                .open("/dev/full")
+                .expect("open /dev/full");
+            let output = Output::new(full_dev).expect("output");
+            output.backlog().write_all(b"lost").expect("write");
+            drop(output);
+            std::thread::sleep(Duration::from_millis(50));
+
+            let open = FullStderr::on_stderr(false);
+            let (started_tx, started_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let image =
+                    std::env::temp_dir().join(format!("lingcore-next-vm-{}", std::process::id()));
+                std::fs::write(&image, test_bzimage()).expect("write kernel");
+                let hv = KvmHv::new().expect("open /dev/kvm");
+                let config = Config {
+                    vcpus: 1,
+                    cmdline: String::new(),
+                    kernel: image.clone(),
+                    memory: 16 << 20,
+                    ..Default::default()
+                };
+                let mut machine = Machine::new(&hv, &config, Vec::new()).expect("assemble next VM");
+                std::fs::remove_file(&image).expect("remove kernel");
+                machine.start().expect("start next VM");
+                machine.stop().expect("stop next VM");
+                machine.wait().expect("wait next VM");
+                let _ = started_tx.send(());
+            });
+            if started_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+                // Release old stderr so an unprotected `console-log` unwinds.
+                let _ = old.reader.read_exact(&mut vec![0u8; old.size]);
+                panic!("next VM blocked on old stderr held by console-log");
+            }
+            drop(open);
         }
     }
 }

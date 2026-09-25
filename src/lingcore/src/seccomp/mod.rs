@@ -188,7 +188,8 @@ impl Thread {
             // opens, connects, sends on, receives on, shuts and closes a host
             // socket per connection. `ioctl` is for `FIONBIO`, and on riscv64
             // for `KVM_IRQ_LINE` which raises the line of a device. `socket`
-            // is for `AF_UNIX` only, other family is refused.
+            // is for `AF_UNIX` only, other family is refused. `splice` with
+            // `SPLICE_F_NONBLOCK` writes a log line to a pipe without waiting.
             Thread::Device { user_net, fs } => {
                 let mut list = BTreeMap::from([
                     (libc::SYS_accept4, Vec::new()),
@@ -196,12 +197,14 @@ impl Thread {
                     (libc::SYS_connect, Vec::new()),
                     (libc::SYS_fcntl, Vec::new()),
                     (libc::SYS_fdatasync, Vec::new()),
+                    (libc::SYS_fstat, Vec::new()),
                     (libc::SYS_lseek, Vec::new()),
                     (SYS_POLL, Vec::new()),
                     (libc::SYS_read, Vec::new()),
                     (libc::SYS_recvfrom, Vec::new()),
                     (libc::SYS_sendto, Vec::new()),
                     (libc::SYS_shutdown, Vec::new()),
+                    (libc::SYS_splice, Vec::new()),
                     (
                         libc::SYS_ioctl,
                         vec![
@@ -493,6 +496,43 @@ mod tests {
             "fsync did not reach the kernel"
         );
         assert_eq!(binding, (-1, libc::EBADF), "bind did not reach the kernel");
+    }
+
+    #[test]
+    fn test_device_thread_fstat_and_splice() {
+        // Device threads classify a log descriptor and splice to a pipe
+        // without waiting; vCPU threads keep `write` alone and refuse both.
+        let probing = || {
+            // SAFETY: all-zero `stat` is valid output storage, -1 is closed.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `st` is valid output storage.
+            let stat = unsafe { libc::fstat(-1, &mut st) };
+            let stat = (stat as libc::c_long, errno());
+            // SAFETY: -1 is not an open descriptor, and NULL offsets take no pointer.
+            let spliced = unsafe {
+                libc::splice(
+                    -1,
+                    std::ptr::null_mut(),
+                    -1,
+                    std::ptr::null_mut(),
+                    1,
+                    libc::SPLICE_F_NONBLOCK,
+                )
+            };
+            (stat, (spliced as libc::c_long, errno()))
+        };
+        let device = Thread::Device {
+            user_net: false,
+            fs: false,
+        };
+        assert_eq!(
+            under(device, probing),
+            ((-1, libc::EBADF), (-1, libc::EBADF))
+        );
+        assert_eq!(
+            under(Thread::Vcpu, probing),
+            ((-1, libc::ENOSYS), (-1, libc::ENOSYS))
+        );
     }
 
     #[test]
