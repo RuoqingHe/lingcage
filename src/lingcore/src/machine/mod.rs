@@ -1348,6 +1348,9 @@ impl<H: Hypervisor> Machine<H> {
         let builder = std::thread::Builder::new().name("device".to_string());
         let spawned = builder.spawn(move || {
             let _signal = SignalOnDrop(Arc::clone(&orders));
+            // Device diagnostics, such as port dial retries, never wait on a
+            // full log sink and hold up shutdown.
+            let _no_wait = crate::logging::no_wait();
             if let Some(filter) = filter {
                 filter.confine()?;
             }
@@ -1580,6 +1583,9 @@ impl<H: Hypervisor> Machine<H> {
                 devices = ended;
             }
         }
+        // Guest threads are joined, so exit lines do not wait on a full
+        // stderr. The guard restores the caller's policy before returning.
+        let _exit = crate::logging::no_wait();
         // Counts are read once no thread serves the devices, the lock is
         // free and each count is final.
         if log::log_enabled!(log::Level::Debug) {
@@ -1876,6 +1882,85 @@ mod tests {
             ));
         }
         let _ = &config;
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn test_device_thread_holds_no_wait() {
+        // The confined device thread serves devices under `no_wait`, so its
+        // diagnostics never block device work or shutdown on a full sink.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::boot::bzimage::tests::bzimage;
+        use crate::devices::virtio::Device;
+        use crate::devices::virtio::queue::Queue;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        struct Probe(Arc<AtomicBool>);
+
+        impl Device for Probe {
+            fn device_id(&self) -> u32 {
+                u32::MAX
+            }
+
+            fn outside(&self) -> Vec<(RawFd, Interest)> {
+                self.0
+                    .store(crate::logging::no_wait_active_for_test(), Ordering::SeqCst);
+                Vec::new()
+            }
+
+            fn notify(
+                &mut self,
+                _: u16,
+                _: &mut Queue,
+                _: &GuestRam,
+            ) -> crate::devices::virtio::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct NoLine;
+
+        impl crate::hv::irq::IrqSender for NoLine {
+            fn send(&self) -> crate::hv::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut payload = vec![0u8; 0x200];
+        payload.extend_from_slice(&[0xeb, 0xfe]); // jmp $
+        let image = std::env::temp_dir().join(format!("lingcore-probe-{}", std::process::id()));
+        std::fs::write(&image, bzimage(&payload)).expect("write the kernel image");
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            vcpus: 1,
+            cmdline: String::new(),
+            confine: Some(Refusal::Trap),
+            kernel: image.clone(),
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        let mut machine = Machine::new(&hv, &config, Vec::new()).expect("assemble the guest");
+        std::fs::remove_file(&image).expect("remove the kernel image");
+        let seen = Arc::new(AtomicBool::new(false));
+        let transport = Shared::new(Transport::new(
+            Box::new(Probe(Arc::clone(&seen))),
+            machine.ram.clone(),
+            Box::new(NoLine),
+        ));
+        machine.wired.push(Wired {
+            transport,
+            ioeventfds: Vec::new(),
+        });
+        machine.start().expect("start the guest");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !seen.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "device thread lacked no_wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        machine.stop().expect("stop the guest");
+        machine.wait().expect("wait");
     }
 
     #[test]

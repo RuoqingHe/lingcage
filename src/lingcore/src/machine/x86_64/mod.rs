@@ -452,8 +452,8 @@ mod tests {
 
         use crate::boot::bzimage::tests::bzimage;
         use crate::console::Output;
-        use crate::console::tests::pipe;
         use crate::hv::backend::kvm::hypervisor::KvmHv;
+        use crate::test_utils::pipe;
 
         // Write a byte to the UART in a loop.
         let program = [

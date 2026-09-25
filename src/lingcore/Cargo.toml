@@ -31,8 +31,8 @@ boot = ["dep:linux-loader", "hv", "mem"]
 fdt = ["dep:vm-fdt", "mem"]
 # Guest-facing devices, serde carries their state.
 devices = ["dep:serde", "dep:serde_json", "vcpu"]
-# Hypervisor backends and the Linux mechanisms under them, libc for poll(2).
-hv = ["dep:libc"]
+# Hypervisor backends and the Linux mechanisms under them.
+hv = []
 # Guest assembly, RAM, kernel, bus and the run loop. aarch64, x86_64 and
 # riscv64 Linux only.
 machine = [
@@ -51,9 +51,9 @@ machine = [
 # serde derives on the hv state types.
 serde = ["dep:serde"]
 # Guest RAM, held as vm-memory regions.
-mem = ["dep:libc", "dep:vm-memory"]
+mem = ["dep:vm-memory"]
 # Per-thread syscall allowlists. aarch64, x86_64 and riscv64 Linux only.
-seccomp = ["dep:libc", "dep:seccompiler"]
+seccomp = ["dep:seccompiler"]
 # vCPU run loop and the bus which it dispatches to.
 vcpu = ["hv"]
 # The `lingcore` binary, boots a guest with KVM. aarch64, x86_64 and
@@ -63,7 +63,7 @@ cli = ["kvm", "machine", "mmds"]
 virtio = ["devices", "mem"]
 # Network stack behind the virtio-net device, guest frames are translated
 # to host sockets in this process.
-netstack = ["dep:libc", "dep:smoltcp", "virtio"]
+netstack = ["dep:smoltcp", "virtio"]
 # Metadata service behind the virtio-net device, a document of the caller
 # is answered inside this process.
 mmds = ["dep:smoltcp", "virtio"]
@@ -71,7 +71,6 @@ mmds = ["dep:smoltcp", "virtio"]
 kvm = [
   "dep:kvm-bindings",
   "dep:kvm-ioctls",
-  "dep:libc",
   "dep:serde",
   "dep:serde_json",
   "dep:vmm-sys-util",
@@ -94,7 +93,7 @@ vm-memory = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 kvm-bindings = { workspace = true, optional = true }
 kvm-ioctls = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
+libc = { workspace = true }
 seccompiler = { workspace = true, optional = true }
 vmm-sys-util = { workspace = true, optional = true }
 

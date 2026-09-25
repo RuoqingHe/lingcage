@@ -38,10 +38,12 @@ static DIAG: OnceLock<Arc<Diagnostics>> = OnceLock::new();
 struct Diagnostics {
     state: Mutex<DiagState>,
     ready: Condvar,
+    drained: Condvar,
 }
 
 struct DiagState {
     lines: VecDeque<String>,
+    writing: bool,
     started: bool,
 }
 
@@ -237,6 +239,9 @@ impl Output {
         if dropped > 0 {
             warn_later(format!("{dropped} bytes of console output dropped"));
         }
+        // `console-log` writes under `no_wait` and never parks on a sink;
+        // wait briefly so the warning reaches the logger before return.
+        drain_diagnostics(WAKE_WITHIN);
     }
 }
 
@@ -302,9 +307,11 @@ fn warn_later(line: String) {
         let diag = Arc::new(Diagnostics {
             state: Mutex::new(DiagState {
                 lines: VecDeque::new(),
+                writing: false,
                 started: false,
             }),
             ready: Condvar::new(),
+            drained: Condvar::new(),
         });
         let writer = Arc::clone(&diag);
         if std::thread::Builder::new()
@@ -324,6 +331,13 @@ fn warn_later(line: String) {
     }
 }
 
+/// Wait up to `within` for queued console diagnostics to reach the log sink.
+fn drain_diagnostics(within: Duration) {
+    if let Some(diag) = DIAG.get() {
+        diag.drain(within);
+    }
+}
+
 impl Diagnostics {
     fn report(&self) {
         loop {
@@ -332,9 +346,40 @@ impl Diagnostics {
                 while state.lines.is_empty() {
                     state = self.ready.wait(state).unwrap();
                 }
-                state.lines.pop_front().unwrap()
+                let line = state.lines.pop_front().unwrap();
+                state.writing = true;
+                line
             };
+            // Log under `no_wait`, so a full old stderr neither parks this
+            // thread nor holds the stderr lock against the next VM.
+            let _no_wait = crate::logging::no_wait();
             warn!("{line}");
+            let mut state = self.state.lock().unwrap();
+            state.writing = false;
+            if state.lines.is_empty() {
+                self.drained.notify_all();
+            }
+        }
+    }
+
+    /// Wait up to `within` until accepted diagnostics were passed to `warn!`.
+    fn drain(&self, within: Duration) {
+        let deadline = Instant::now().checked_add(within);
+        let mut state = self.state.lock().unwrap();
+        while state.writing || !state.lines.is_empty() {
+            match deadline {
+                Some(at) => {
+                    let left = at.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let (next, _) = self.drained.wait_timeout(state, left).unwrap();
+                    state = next;
+                }
+                None => {
+                    state = self.drained.wait(state).unwrap();
+                }
+            }
         }
     }
 }
@@ -366,24 +411,11 @@ fn write_chunk(inner: &Inner, sink: &mut impl Write, bytes: &[u8]) -> io::Result
 pub(crate) mod tests {
     use std::fs::File;
     use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::fd::{AsRawFd, RawFd};
     use std::time::{Duration, Instant};
 
     use crate::console::*;
-
-    /// Returns both ends of a pipe and the count of bytes it takes.
-    pub(crate) fn pipe() -> (File, File, usize) {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` is a valid array of two descriptors.
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        // SAFETY: both descriptors were returned by `pipe2` and are now owned.
-        let (reader, writer) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
-        // The kernel rounds the size up to a page.
-        // SAFETY: `fcntl` takes a descriptor, a command and a size.
-        let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        assert!(size >= 4096, "pipe size {size}");
-        (reader, writer, size as usize)
-    }
+    use crate::test_utils::pipe;
 
     /// Returns `true` if `fd` is readable at once.
     fn readable(fd: RawFd) -> bool {
