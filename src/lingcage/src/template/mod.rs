@@ -255,7 +255,8 @@ impl Template {
     }
 
     /// Returns path of the kernel used to build the template. A clone does
-    /// not open it, but `Config::kernel` still has to point to it.
+    /// not open it, but the kernel image of `Config::payload` still has to
+    /// point to it.
     pub fn kernel_path(&self) -> PathBuf {
         self.dir.join("kernel.img")
     }

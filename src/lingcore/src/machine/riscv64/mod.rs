@@ -22,7 +22,7 @@ use crate::hv::hypervisor::Hypervisor;
 use crate::hv::vcpu::Vcpu;
 use crate::hv::vm::Vm;
 use crate::machine::vmgenid::{self, VmGenId};
-use crate::machine::{BOOT_VCPU, Config, Error, Result, virtio_at, virtio_count};
+use crate::machine::{BOOT_VCPU, Config, Error, Payload, Result, virtio_at, virtio_count};
 use crate::mem::GuestRam;
 
 /// Start of guest RAM. Kernel is loaded `text_offset` above it, which is
@@ -86,11 +86,12 @@ const AIA: Aia = Aia {
     ids: 63,
 };
 
-/// Kernel as left in RAM by `load`, together with the initramfs named
-/// by the device tree.
+/// Kernel as left in RAM by `load`, together with the initramfs and the
+/// command line named by the device tree.
 pub(in crate::machine) struct Loaded {
     kernel: boot::Kernel,
     initrd: Option<boot::Initrd>,
+    cmdline: String,
 }
 
 /// Returns the guest range occupied by `size` bytes of RAM, starting
@@ -101,16 +102,25 @@ pub(in crate::machine) fn layout(size: u64) -> Vec<(u64, u64)> {
 
 /// Load the kernel and the initramfs named by `config` into `ram`.
 pub(in crate::machine) fn load(config: &Config, ram: &GuestRam) -> Result<Loaded> {
-    let mut image = File::open(&config.kernel).map_err(Error::Image)?;
+    let Payload::Kernel {
+        image,
+        initrd,
+        cmdline,
+    } = &config.payload;
+    let mut image = File::open(image).map_err(Error::Image)?;
     let kernel = boot::load_kernel(ram, RAM_AT, &mut image)?;
-    let initrd = match &config.initrd {
+    let initrd = match initrd {
         Some(path) => {
             let mut image = File::open(path).map_err(Error::Image)?;
             Some(boot::load_initrd(ram, &kernel, &mut image)?)
         }
         None => None,
     };
-    Ok(Loaded { kernel, initrd })
+    Ok(Loaded {
+        kernel,
+        initrd,
+        cmdline: cmdline.clone(),
+    })
 }
 
 /// Create the vCPUs counted by `config`, then the AIA, which names an
@@ -169,7 +179,7 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 kernel.kernel.entry,
                 RAM_AT + config.memory - kernel.kernel.entry,
             ),
-            cmdline: &config.cmdline,
+            cmdline: &kernel.cmdline,
             initrd: kernel.initrd,
             aia: &AIA,
             genid: fdt::Named {
@@ -271,11 +281,14 @@ mod tests {
         let console = Tap(Arc::new(Mutex::new(Vec::new())));
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             // `Trap` ends the test with `SIGSYS` on a syscall missed by the
             // allowlists.
             confine: Some(Refusal::Trap),
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -319,9 +332,12 @@ mod tests {
         let console = Tap(Arc::new(Mutex::new(Vec::new())));
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -351,9 +367,12 @@ mod tests {
         let image = image_of("reset", &RESET);
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -404,9 +423,12 @@ mod tests {
         let console = Counter(Arc::new(Mutex::new(0)));
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -482,9 +504,12 @@ mod tests {
         let image = image_of("spin", &SPIN);
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -510,9 +535,12 @@ mod tests {
         let image = image_of("state", &SHUTDOWN);
         let config = Config {
             vcpus: 1,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -545,9 +573,12 @@ mod tests {
         let image = image_of("smp", &SHUTDOWN);
         let config = Config {
             vcpus: VCPUS,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };

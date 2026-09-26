@@ -63,6 +63,9 @@
 - \[[#21](https://github.com/lingcage/lingcage/pull/21)\] `Channel` takes `ports` in place of `at`
   and `named`, breaking the 0.2.0 API.
 - \[[#21](https://github.com/lingcage/lingcage/pull/21)\] `--channel` needs a prefix or `--vsock`.
+- \[[#25](https://github.com/lingcage/lingcage/pull/25)\] `Config` takes `payload`, a
+  `Payload::Kernel` holding `image`, `initrd` and `cmdline`, in place of `kernel`, `initrd` and
+  `cmdline`, breaking the 0.2.0 API. `Payload` is `non_exhaustive`.
 
 ### Fixed
 

@@ -156,7 +156,7 @@ pub enum Error {
     /// Failed to start a guest thread.
     #[error("failed to start thread")]
     Thread(#[source] std::io::Error),
-    /// `Config::kernel` is empty on a boot.
+    /// Kernel image of `Config::payload` is empty on a boot.
     #[error("guest needs a kernel")]
     NoKernel,
     /// A page of the RAM image went missing under a clone, see `faulted`.
@@ -363,18 +363,50 @@ pub struct Network {
     pub metadata: Option<MetadataConfig>,
 }
 
+/// Payload the first vCPU of a guest runs. The enum is `non_exhaustive`,
+/// so adding a boot method does not break downstream matches.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum Payload {
+    /// Kernel loaded into RAM and entered directly.
+    Kernel {
+        /// Kernel image path, a bzImage on x86_64 or an Image on aarch64
+        /// and riscv64. A clone takes its kernel from the RAM image, so it
+        /// may be empty.
+        image: PathBuf,
+        /// Initramfs path, a cpio archive loaded above the kernel.
+        initrd: Option<PathBuf>,
+        /// Kernel command line.
+        cmdline: String,
+    },
+}
+
+impl Default for Payload {
+    /// Kernel with an empty image path, refused on a boot.
+    fn default() -> Self {
+        Payload::Kernel {
+            image: PathBuf::new(),
+            initrd: None,
+            cmdline: String::new(),
+        }
+    }
+}
+
 /// Guest configuration which a `Machine` is assembled from.
 ///
-/// `kernel` has no default and an empty path is refused. Other fields
-/// can be taken from `Default::default()`:
+/// `payload` has no usable default, a kernel with an empty image path is
+/// refused. Other fields can be taken from `Default::default()`:
 ///
 /// ```no_run
-/// # use lingcore::machine::Config;
+/// # use lingcore::machine::{Config, Payload};
 /// let config = Config {
-///     kernel: "bzImage".into(),
+///     payload: Payload::Kernel {
+///         image: "bzImage".into(),
+///         initrd: None,
+///         cmdline: "console=ttyS0".to_string(),
+///     },
 ///     memory: 256 << 20,
 ///     vcpus: 2,
-///     cmdline: "console=ttyS0".to_string(),
 ///     ..Default::default()
 /// };
 /// ```
@@ -384,13 +416,8 @@ pub struct Config {
     pub memory: u64,
     /// Number of vCPUs, at least one.
     pub vcpus: u16,
-    /// Kernel image path, a bzImage on x86_64 or an Image on riscv64. A
-    /// clone takes its kernel from the RAM image, so it may be empty.
-    pub kernel: PathBuf,
-    /// Initramfs path, a cpio archive loaded above the kernel.
-    pub initrd: Option<PathBuf>,
-    /// Kernel command line.
-    pub cmdline: String,
+    /// Payload of the guest.
+    pub payload: Payload,
     /// Files backing the disks of the guest, in the order the guest sees
     /// them. At most `DISKS` of them.
     pub disks: Vec<Disk>,
@@ -416,9 +443,7 @@ impl Default for Config {
         Config {
             memory: DEFAULT_MEMORY,
             vcpus: 1,
-            kernel: PathBuf::new(),
-            initrd: None,
-            cmdline: String::new(),
+            payload: Payload::default(),
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),
@@ -797,7 +822,8 @@ impl<H: Hypervisor> Machine<H> {
         if config.vcpus == 0 {
             return Err(Error::NoVcpus);
         }
-        if entry == Entry::Boot && config.kernel.as_os_str().is_empty() {
+        let Payload::Kernel { image, .. } = &config.payload;
+        if entry == Entry::Boot && image.as_os_str().is_empty() {
             return Err(Error::NoKernel);
         }
         if config.disks.len() > DISKS {
@@ -842,7 +868,7 @@ impl<H: Hypervisor> Machine<H> {
         match entry {
             Entry::Boot => info!(
                 "kernel loaded from {}, {:.1} ms",
-                config.kernel.display(),
+                image.display(),
                 since(assembled)
             ),
             Entry::Restored => info!("RAM cloned from a template, {:.1} ms", since(assembled)),
@@ -1753,9 +1779,12 @@ mod tests {
             let hv = KvmHv::new().expect("open /dev/kvm");
             let config = Config {
                 vcpus: 1,
-                cmdline: String::new(),
+                payload: Payload::Kernel {
+                    image: PathBuf::from("/nonexistent/kernel"),
+                    initrd: None,
+                    cmdline: String::new(),
+                },
                 confine: None,
-                kernel: PathBuf::from("/nonexistent/kernel"),
                 memory: 16 << 20,
                 disks: (0..DISKS).map(|_| Disk::writable("/dev/null")).collect(),
                 shares: (0..SHARES)
@@ -1790,9 +1819,12 @@ mod tests {
             let hv = KvmHv::new().expect("open /dev/kvm");
             let config = Config {
                 vcpus: 1,
-                cmdline: String::new(),
+                payload: Payload::Kernel {
+                    image: PathBuf::from("/nonexistent/kernel"),
+                    initrd: None,
+                    cmdline: String::new(),
+                },
                 confine: None,
-                kernel: PathBuf::from("/nonexistent/kernel"),
                 memory: 16 << 20,
                 disks: (0..DISKS + 1)
                     .map(|_| Disk::writable("/dev/null"))
@@ -1824,9 +1856,12 @@ mod tests {
             ] {
                 let config = Config {
                     vcpus: 1,
-                    cmdline: String::new(),
+                    payload: Payload::Kernel {
+                        image: PathBuf::from("/nonexistent/kernel"),
+                        initrd: None,
+                        cmdline: String::new(),
+                    },
                     confine: None,
-                    kernel: PathBuf::from("/nonexistent/kernel"),
                     memory: 16 << 20,
                     channel: Some(Channel {
                         cid,
@@ -1849,7 +1884,11 @@ mod tests {
         // Entropy is on the first slot and a disk sits behind it, so a
         // guest with three disks holds four devices.
         let mut config = Config {
-            kernel: PathBuf::from("/nonexistent/kernel"),
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
             ..Default::default()
         };
         assert_eq!(virtio_count(&config), 1);
@@ -1865,9 +1904,12 @@ mod tests {
     fn test_reject_zero_vcpus() {
         let config = Config {
             vcpus: 0,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: PathBuf::from("/nonexistent/kernel"),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -1935,9 +1977,12 @@ mod tests {
         let hv = KvmHv::new().expect("open /dev/kvm");
         let config = Config {
             vcpus: 1,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: Some(Refusal::Trap),
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -1964,6 +2009,25 @@ mod tests {
     }
 
     #[test]
+    fn test_reject_default_payload() {
+        // The default payload is a kernel with no image, which a boot refuses.
+        #[cfg(all(feature = "kvm", target_os = "linux"))]
+        {
+            use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+            let hv = KvmHv::new().expect("open /dev/kvm");
+            let config = Config {
+                memory: 16 << 20,
+                ..Default::default()
+            };
+            assert!(matches!(
+                Machine::new(&hv, &config, Vec::new()),
+                Err(Error::NoKernel)
+            ));
+        }
+    }
+
+    #[test]
     fn test_reject_unreadable_kernel() {
         #[cfg(all(feature = "kvm", target_os = "linux"))]
         {
@@ -1972,9 +2036,12 @@ mod tests {
             let hv = KvmHv::new().expect("open /dev/kvm");
             let config = Config {
                 vcpus: 1,
-                cmdline: String::new(),
+                payload: Payload::Kernel {
+                    image: PathBuf::from("/nonexistent/kernel"),
+                    initrd: None,
+                    cmdline: String::new(),
+                },
                 confine: None,
-                kernel: PathBuf::from("/nonexistent/kernel"),
                 memory: 16 << 20,
                 ..Default::default()
             };
