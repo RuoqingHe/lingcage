@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
 use lingcore::hv::vcpu::VmExit;
-use lingcore::machine::{Channel, Config, Machine, Ports, State};
+use lingcore::machine::{Channel, Config, Machine, Payload, Ports, State};
 use lingcore::seccomp::Refusal;
 
 use crate::error::{Error, Result};
@@ -539,9 +539,11 @@ fn assemble(
     let config = Config {
         memory: shape.memory,
         vcpus: shape.vcpus,
-        kernel: template.kernel_path(),
-        initrd: None,
-        cmdline: String::new(),
+        payload: Payload::Kernel {
+            image: template.kernel_path(),
+            initrd: None,
+            cmdline: String::new(),
+        },
         disks: Vec::new(),
         shares: Vec::new(),
         ports: Vec::new(),

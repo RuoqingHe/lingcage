@@ -27,7 +27,7 @@ use crate::hv::hypervisor::Hypervisor;
 use crate::hv::vcpu::Vcpu;
 use crate::hv::vm::Vm;
 use crate::machine::vmgenid::VmGenId;
-use crate::machine::{BOOT_VCPU, Config, Error, Result, virtio_at, virtio_count};
+use crate::machine::{BOOT_VCPU, Config, Error, Payload, Result, virtio_at, virtio_count};
 use crate::mem::GuestRam;
 
 /// End of low RAM. Window from here to 4 GiB holds the I/O APIC and the
@@ -112,16 +112,21 @@ pub(in crate::machine) fn layout(size: u64) -> Vec<(u64, u64)> {
 /// Load the kernel and the initramfs named by `config` into `ram`, then
 /// write boot parameters and the MP table.
 pub(in crate::machine) fn load(config: &Config, ram: &GuestRam) -> Result<Loaded> {
-    let mut image = File::open(&config.kernel).map_err(Error::Image)?;
+    let Payload::Kernel {
+        image,
+        initrd,
+        cmdline,
+    } = &config.payload;
+    let mut image = File::open(image).map_err(Error::Image)?;
     let kernel = boot::load_kernel(ram, &mut image)?;
-    let initrd = match &config.initrd {
+    let initrd = match initrd {
         Some(path) => {
             let mut image = File::open(path).map_err(Error::Image)?;
             Some(boot::load_initrd(ram, &kernel, &mut image)?)
         }
         None => None,
     };
-    boot::write_boot_params(ram, &kernel, &config.cmdline, initrd)?;
+    boot::write_boot_params(ram, &kernel, cmdline, initrd)?;
     mptable::write(ram, config.vcpus)?;
     Ok(kernel)
 }
@@ -310,11 +315,14 @@ mod tests {
         let console = Tap(Arc::new(Mutex::new(Vec::new())));
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             // With `Trap` a syscall missed by the allowlists ends the test with
             // `SIGSYS`.
             confine: Some(Refusal::Trap),
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -379,9 +387,12 @@ mod tests {
         let console = Tap(Arc::new(Mutex::new(Vec::new())));
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -425,9 +436,12 @@ mod tests {
 
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -473,11 +487,14 @@ mod tests {
         let output = Output::new(writer).expect("output");
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             // With `Trap` a syscall missed by the allowlists ends the test with
             // `SIGSYS`.
             confine: Some(Refusal::Trap),
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -515,9 +532,12 @@ mod tests {
         let hv = KvmHv::new().expect("open /dev/kvm");
         let mut config = Config {
             vcpus: 1,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             channel: Some(Channel {
                 cid: 3,
@@ -607,9 +627,12 @@ mod tests {
         std::fs::write(&image, bzimage(&payload)).expect("write the kernel image");
         let config = Config {
             vcpus: 1,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: RAM,
             ..Default::default()
         };
@@ -700,9 +723,12 @@ mod tests {
         let console = Counter(Arc::new(Mutex::new(0)));
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -792,9 +818,12 @@ mod tests {
 
         let config = Config {
             vcpus: 1,
-            cmdline: "console=ttyS0".to_string(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -830,9 +859,12 @@ mod tests {
 
         let config = Config {
             vcpus: 1,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };
@@ -876,9 +908,12 @@ mod tests {
 
         let config = Config {
             vcpus: VCPUS,
-            cmdline: String::new(),
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
             confine: None,
-            kernel: image.clone(),
             memory: 16 << 20,
             ..Default::default()
         };

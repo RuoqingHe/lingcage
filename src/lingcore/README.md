@@ -56,17 +56,19 @@ capture:
 use lingcore::console::Output;
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
 use lingcore::machine::snapshot::Snapshot;
-use lingcore::machine::{Config, Machine};
+use lingcore::machine::{Config, Machine, Payload};
 use lingcore::seccomp::Refusal;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hv = KvmHv::new()?;
 
-    // Need to supply a working `kernel`.
+    // Need to supply a working kernel `image`.
     let config = Config {
-        kernel: "/path/to/kernel".into(),
-        initrd: Some("rootfs.cpio".into()),
-        cmdline: "console=ttyS0".into(),
+        payload: Payload::Kernel {
+            image: "/path/to/kernel".into(),
+            initrd: Some("rootfs.cpio".into()),
+            cmdline: "console=ttyS0".into(),
+        },
         memory: 512 << 20,
         vcpus: 2,
         confine: Some(Refusal::Trap),

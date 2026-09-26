@@ -33,7 +33,8 @@ mod imp {
     use lingcore::logging::{Logger, level_of, no_wait, write_stderr};
     use lingcore::machine::snapshot::Snapshot;
     use lingcore::machine::{
-        Channel, Config, Disk, Link, Machine, MetadataConfig, Network, Ports, Rate, Share, control,
+        Channel, Config, Disk, Link, Machine, MetadataConfig, Network, Payload, Ports, Rate, Share,
+        control,
     };
     use lingcore::seccomp::Refusal;
 
@@ -684,14 +685,16 @@ mod imp {
             None => return Err(usage_err("--vsock needs --channel".to_string())),
         };
         let mut config = Config {
-            kernel: PathBuf::from(kernel),
+            payload: Payload::Kernel {
+                image: PathBuf::from(kernel),
+                initrd: parsed.value("initrd").map(PathBuf::from),
+                cmdline: parsed
+                    .value("cmdline")
+                    .unwrap_or("console=ttyS0")
+                    .to_string(),
+            },
             balloon: parsed.value("balloon").is_some(),
             channel,
-            initrd: parsed.value("initrd").map(PathBuf::from),
-            cmdline: parsed
-                .value("cmdline")
-                .unwrap_or("console=ttyS0")
-                .to_string(),
             memory: 512 << 20,
             disks: parsed
                 .each("disk")
@@ -1304,7 +1307,10 @@ mod imp {
             let config = config_of(&parsed).unwrap();
             assert_eq!(config.vcpus, 2);
             assert_eq!(config.memory, 1 << 30);
-            assert_eq!(config.cmdline, "console=ttyS0");
+            assert!(matches!(
+                config.payload,
+                Payload::Kernel { cmdline, .. } if cmdline == "console=ttyS0"
+            ));
             assert_eq!(config.confine, Some(Refusal::Trap));
         }
 
@@ -1389,7 +1395,10 @@ mod imp {
                 .map(|s| s.to_string())
                 .collect();
             let config = config_of(&parse(&args).unwrap()).unwrap();
-            assert!(config.kernel.as_os_str().is_empty());
+            assert!(matches!(
+                config.payload,
+                Payload::Kernel { image, .. } if image.as_os_str().is_empty()
+            ));
         }
 
         #[test]
@@ -1869,8 +1878,11 @@ mod imp {
                 let hv = KvmHv::new().expect("open /dev/kvm");
                 let config = Config {
                     vcpus: 1,
-                    cmdline: String::new(),
-                    kernel: image.clone(),
+                    payload: Payload::Kernel {
+                        image: image.clone(),
+                        initrd: None,
+                        cmdline: String::new(),
+                    },
                     memory: 16 << 20,
                     ..Default::default()
                 };
