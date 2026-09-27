@@ -16,7 +16,7 @@ use acpi_tables::sdt::Sdt;
 use acpi_tables::xsdt::XSDT;
 use acpi_tables::{Aml, aml};
 
-use crate::devices::pm1;
+use crate::devices::shutdown;
 use crate::machine::{Error, Result};
 use crate::mem::GuestRam;
 
@@ -108,10 +108,9 @@ pub struct Parts {
     pub genid: u64,
     /// Interrupt line of the GED, `\_SB_.GED_`.
     pub events: u8,
-    /// Interrupt line of the SCI.
-    pub sci: u8,
-    /// Port base of the PM1 register block.
-    pub pm1: u16,
+    /// Port of the shutdown device, named as sleep control and sleep
+    /// status register.
+    pub sleep: u16,
     /// Port the reset register writes to.
     pub reset_port: u16,
     /// Value carried by the reset register.
@@ -204,10 +203,10 @@ fn lay_namespace(laying: &mut Laying, parts: &Parts) -> Result<u64> {
         vec![&kind, &resources, &handler],
     );
 
-    // `\_S5` names the `SLP_TYP` which PM1 control register takes for
-    // soft off. Kernel which can not read one registers no power-off
+    // `\_S5` names the `SLP_TYP` which the sleep control register takes
+    // for soft off. A kernel which can not read one registers no power-off
     // method.
-    let state = pm1::SOFT_OFF;
+    let state = shutdown::SOFT_OFF;
     let off = aml::Name::new(
         aml::Path::new(SOFT_OFF_PATH),
         &aml::Package::new(vec![&state, &state]),
@@ -226,22 +225,28 @@ fn lay_namespace(laying: &mut Laying, parts: &Parts) -> Result<u64> {
     laying.lay(table.as_slice())
 }
 
-/// Write the FADT, `X_DSDT` naming the namespace, the PM1 block, the SCI
-/// and the reset register. `HW_REDUCED_ACPI` stays clear, otherwise a
-/// kernel reading it takes the reset of the firmware and finds no PM1
-/// block (ACPI 6.5, 4.1).
+/// Write the FADT, `X_DSDT` naming the namespace, the sleep registers and
+/// the reset register. `HW_REDUCED_ACPI` is set, so a kernel takes no PM1
+/// block and no SCI, and powers off through the sleep control register
+/// (ACPI 6.5, section 4.1).
 fn lay_machine(laying: &mut Laying, namespace: u64, parts: &Parts) -> Result<u64> {
     let mut table = FADTBuilder::new(OEM_ID, *b"LINGFADT", OEM_REVISION)
         .dsdt_64(namespace)
         .flag(Flags::Wbinvd)
         .flag(Flags::PwrButton)
         .flag(Flags::SlpButton)
-        .flag(Flags::ResetRegSup);
-    table.sci_int = u16::from(parts.sci).into();
-    table.pm1a_evt_blk = u32::from(parts.pm1).into();
-    table.pm1_evt_len = pm1::EVENT_PORTS;
-    table.pm1a_cnt_blk = (u32::from(parts.pm1) + u32::from(pm1::EVENT_PORTS)).into();
-    table.pm1_cnt_len = pm1::CONTROL_PORTS;
+        .flag(Flags::ResetRegSup)
+        .flag(Flags::HwReducedAcpi);
+    // One port takes sleep control and reads sleep status.
+    let sleep = GAS::new(
+        AddressSpace::SystemIo,
+        u8::BITS as u8,
+        0,
+        AccessSize::ByteAccess,
+        u64::from(parts.sleep),
+    );
+    table.sleep_control_reg = sleep;
+    table.sleep_status_reg = sleep;
     table.iapc_boot_arch = BOOT_ARCHITECTURE.into();
     table.reset_reg = GAS::new(
         AddressSpace::SystemIo,
@@ -339,15 +344,15 @@ fn line(part: &Named) -> Option<aml::Interrupt> {
 mod tests {
     use crate::machine::x86_64::acpi::*;
 
-    /// Two vCPUs, the VM generation ID, the PM1 block, console at `COM1` and
-    /// two virtio blocks, the shape assembled by `machine::Machine`.
+    /// Two vCPUs, the VM generation ID, the shutdown device, console at
+    /// `COM1` and two virtio blocks, the shape assembled by
+    /// `machine::Machine`.
     fn parts() -> Parts {
         Parts {
             vcpus: 2,
             genid: GENID_AT,
             events: 9,
-            sci: 10,
-            pm1: 0x600,
+            sleep: 0x600,
             reset_port: 0x64,
             reset_value: 0xfe,
             console: Named {
@@ -453,42 +458,50 @@ mod tests {
     const SCI_INT: u64 = 46;
     const PM1A_EVT_BLK: u64 = 56;
     const PM1A_CNT_BLK: u64 = 64;
-    const PM1_EVT_LEN: u64 = 88;
-    const PM1_CNT_LEN: u64 = 89;
     const FLAGS: u64 = 112;
     const RESET_REG: u64 = 116;
     const RESET_VALUE: u64 = 128;
+    const SLEEP_CONTROL_REG: u64 = 244;
+    const SLEEP_STATUS_REG: u64 = 256;
 
     #[test]
-    fn test_fadt_pm1_and_reset_register() {
+    fn test_fadt_sleep_and_reset_registers() {
         let ram = ram();
         let parts = parts();
         lay(&ram, &parts).expect("lay tables");
         let machine = machine_table(&ram);
         let long = |at: u64| u32::from_le_bytes(read(&ram, machine + at, 4).try_into().unwrap());
 
-        // Hardware reduced machine has no PM1 block, and a kernel reading
-        // the flag takes the reset of the firmware over the register below.
-        assert_eq!(
+        // A hardware-reduced machine takes neither a PM1 block nor an SCI.
+        assert_ne!(
             long(FLAGS) & Flags::HwReducedAcpi as u32,
             0,
-            "machine reports itself as hardware reduced"
+            "machine is not hardware reduced"
         );
         assert_ne!(
             long(FLAGS) & Flags::ResetRegSup as u32,
             0,
             "no reset support"
         );
-
-        // The PM1 block, as placed on the bus by `place_fixed`.
-        assert_eq!(long(PM1A_EVT_BLK), u32::from(parts.pm1));
+        assert_eq!(long(PM1A_EVT_BLK), 0, "FADT names a PM1 event block");
+        assert_eq!(long(PM1A_CNT_BLK), 0, "FADT names a PM1 control block");
         assert_eq!(
-            long(PM1A_CNT_BLK),
-            u32::from(parts.pm1) + u32::from(pm1::EVENT_PORTS)
+            read(&ram, machine + SCI_INT, 2),
+            [0, 0],
+            "FADT names an SCI"
         );
-        assert_eq!(read(&ram, machine + PM1_EVT_LEN, 1)[0], pm1::EVENT_PORTS);
-        assert_eq!(read(&ram, machine + PM1_CNT_LEN, 1)[0], pm1::CONTROL_PORTS);
-        assert_eq!(read(&ram, machine + SCI_INT, 1)[0], parts.sci);
+
+        // Both sleep registers are a byte at the port of the shutdown
+        // device.
+        for at in [SLEEP_CONTROL_REG, SLEEP_STATUS_REG] {
+            let register = read(&ram, machine + at, 12);
+            assert_eq!(register[0], AddressSpace::SystemIo as u8, "not a port");
+            assert_eq!(register[1], u8::BITS as u8, "not a byte wide");
+            assert_eq!(
+                u64::from_le_bytes(register[4..12].try_into().expect("eight bytes")),
+                u64::from(parts.sleep)
+            );
+        }
 
         // The reset register, a byte written to the i8042 command port.
         let register = read(&ram, machine + RESET_REG, 12);
@@ -519,8 +532,8 @@ mod tests {
             .position(|window| window == b"_S5_")
             .expect("no _S5 in the DSDT");
         assert!(
-            table[at..].contains(&pm1::SOFT_OFF),
-            "_S5 does not carry the sleep type taken by PM1 block"
+            table[at..].contains(&shutdown::SOFT_OFF),
+            "_S5 does not carry the sleep type taken by the sleep control register"
         );
     }
 }

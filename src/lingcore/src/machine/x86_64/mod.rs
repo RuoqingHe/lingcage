@@ -20,8 +20,8 @@ use crate::boot;
 use crate::devices::Shared;
 use crate::devices::bus::Bus;
 use crate::devices::i8042::I8042;
-use crate::devices::pm1::{self, Pm1};
 use crate::devices::serial::Serial;
+use crate::devices::shutdown::Shutdown;
 use crate::devices::virtio::mmio;
 use crate::hv::hypervisor::Hypervisor;
 use crate::hv::vcpu::Vcpu;
@@ -51,9 +51,9 @@ const I8042_COMMAND: u16 = 0x64;
 /// carried by the reset register of FADT.
 const I8042_RESET: u8 = 0xfe;
 
-/// Port base of the ACPI PM1 register block, above the ports of fixed
-/// devices of a PC.
-const PM1_AT: u16 = 0x600;
+/// Port of the ACPI shutdown device, above the ports of fixed devices
+/// of a PC.
+const SHUTDOWN_AT: u16 = 0x600;
 
 /// IRQ of the first serial console, `ttyS0`.
 pub(in crate::machine) const COM1_IRQ: u8 = 4;
@@ -66,16 +66,13 @@ pub(in crate::machine) const VIRTIO_AT: u64 = 0xd000_0000;
 /// on a PC.
 pub(in crate::machine) const EVENTS_IRQ: u8 = 9;
 
-/// IRQ of the SCI. No device on the bus raises it, but the FADT names a
-/// line and the kernel takes it, so no other device is put on this one.
-const SCI_IRQ: u8 = 10;
-
 /// IRQ of the first virtio device, an ISA line free on PC.
 pub(in crate::machine) const VIRTIO_IRQ: u8 = 5;
 
 /// Lines a virtio device is put on, in the order they are taken. The
-/// GED and the SCI are left out, since the kernel holds both from the
-/// tables and refuses a device which asks for either with `EBUSY`.
+/// GED is left out, since the kernel holds it from the tables and
+/// refuses a device which asks for it with `EBUSY`. Line 10 carried the
+/// SCI of a PM1 block and is left out too, so each device keeps its line.
 ///
 /// Lines up to fifteen come first. The 8259 pair carries those and the
 /// I/O APIC alone carries the rest, so a guest booted with `noapic`
@@ -151,15 +148,15 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
 }
 
 /// Place the fixed devices on `bus`, `uart` on COM1, the i8042 command
-/// port used by a kernel for its reset request, and the PM1 block used
-/// for its power-off request.
+/// port used by a kernel for its reset request, and the shutdown device
+/// taking its power-off request through the sleep registers of FADT.
 pub(in crate::machine) fn place_fixed<W>(bus: &mut Bus, uart: Shared<Serial<W>>) -> Result<()>
 where
     W: Write + Send + 'static,
 {
     bus.place_port(COM1, COM1_SIZE, Box::new(uart))?;
     bus.place_port(I8042_COMMAND, 1, Box::new(I8042))?;
-    bus.place_port(PM1_AT, pm1::SIZE, Box::new(Pm1::default()))?;
+    bus.place_port(SHUTDOWN_AT, 1, Box::new(Shutdown))?;
     Ok(())
 }
 
@@ -179,8 +176,7 @@ pub(in crate::machine) fn enter<V: Vcpu>(
             vcpus: config.vcpus,
             genid: genid.at(),
             events: EVENTS_IRQ,
-            sci: SCI_IRQ,
-            pm1: PM1_AT,
+            sleep: SHUTDOWN_AT,
             reset_port: I8042_COMMAND,
             reset_value: I8042_RESET,
             console: acpi::Named {
@@ -223,15 +219,15 @@ mod tests {
     }
 
     #[test]
-    fn test_virtio_lines_leave_out_events_and_sci() {
+    fn test_virtio_lines_leave_out_events_and_line_10() {
         let taken: Vec<u8> = (0..).map_while(virtio_line).collect();
         assert!(
             !taken.contains(&EVENTS_IRQ),
             "a virtio device sits on the line of the GED: {taken:?}"
         );
         assert!(
-            !taken.contains(&SCI_IRQ),
-            "a virtio device sits on the line of the SCI: {taken:?}"
+            !taken.contains(&10),
+            "a virtio device sits on line 10, which kept devices on their lines: {taken:?}"
         );
         assert!(
             !taken.contains(&COM1_IRQ),
@@ -455,6 +451,93 @@ mod tests {
             VmExit::Reboot,
             "guest ran past the reset"
         );
+    }
+
+    /// Run `program` as a kernel in an image named after `test`, and return
+    /// the exit with the bytes the console got.
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    fn run_on_ports(test: &str, program: &[u8]) -> (VmExit, Vec<u8>) {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use crate::boot::bzimage::tests::bzimage;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        /// Sink for the test to read back after the run.
+        #[derive(Clone)]
+        struct Tap(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Tap {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut payload = vec![0u8; 0x200];
+        payload.extend_from_slice(program);
+        let image = std::env::temp_dir().join(format!("lingcore-{test}-{}", std::process::id()));
+        std::fs::write(&image, bzimage(&payload)).expect("write the kernel image");
+
+        let console = Tap(Arc::new(Mutex::new(Vec::new())));
+        let config = Config {
+            vcpus: 1,
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: "console=ttyS0".to_string(),
+            },
+            confine: None,
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let mut machine = Machine::new(&hv, &config, console.clone()).expect("assemble the guest");
+        std::fs::remove_file(&image).expect("remove the kernel image");
+
+        machine.start().expect("start the guest");
+        let exit = machine.wait().expect("run");
+        let bytes = console.0.lock().unwrap().clone();
+        (exit, bytes)
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_sleep_control_powers_off() {
+        // Guest writes soft off to the shutdown device, then a byte to the
+        // console and `ud2`. A run which dropped the power-off ends on the
+        // fault too, but with the byte sent.
+        let program = [
+            0xba, 0x00, 0x06, 0x00, 0x00, // mov edx, 0x600
+            0xb0, 0x34, // mov al, (5 << 2) | (1 << 5)
+            0xee, // out dx, al
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xb0, 0x78, // mov al, 'x'
+            0xee, // out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        let (exit, console) = run_on_ports("power-off", &program);
+        assert_eq!(exit, VmExit::Shutdown);
+        assert_eq!(console, b"", "guest ran past the power-off");
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_shutdown_device_reset_exits_reboot() {
+        // `RESET` written to the shutdown device resets the guest. A run
+        // which dropped the reset ends on the fault of `ud2` instead.
+        let program = [
+            0xba, 0x00, 0x06, 0x00, 0x00, // mov edx, 0x600
+            0xb0, 0x01, // mov al, 1
+            0xee, // out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        let (exit, _) = run_on_ports("shutdown-reset", &program);
+        assert_eq!(exit, VmExit::Reboot, "guest ran past the reset");
     }
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]
@@ -784,7 +867,7 @@ mod tests {
         assert_eq!(
             devices.len(),
             4,
-            "console, keyboard controller, PM1 block and entropy source"
+            "console, keyboard controller, shutdown device and entropy source"
         );
         assert!(
             devices
