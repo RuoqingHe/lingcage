@@ -16,6 +16,7 @@ pub mod bus;
 pub mod i8042;
 pub mod pm1;
 pub mod serial;
+pub mod shutdown;
 #[cfg(feature = "virtio")]
 pub mod virtio;
 

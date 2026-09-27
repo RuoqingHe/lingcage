@@ -42,6 +42,9 @@
 - \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Add `logging::no_wait` and `write_stderr`:
   lines under `no_wait` write without waiting on a full pipe, socket or terminal, dropping what does
   not fit at once.
+- \[[#26](https://github.com/lingcage/lingcage/pull/26)\] Add ACPI shutdown device:
+  `devices::shutdown::Shutdown` takes the sleep and reset requests of a hardware-reduced ACPI
+  machine at one port.
 
 ### Changed
 
