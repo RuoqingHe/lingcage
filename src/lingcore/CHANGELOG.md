@@ -69,6 +69,10 @@
 - \[[#25](https://github.com/lingcage/lingcage/pull/25)\] `Config` takes `payload`, a
   `Payload::Kernel` holding `image`, `initrd` and `cmdline`, in place of `kernel`, `initrd` and
   `cmdline`, breaking the 0.2.0 API. `Payload` is `non_exhaustive`.
+- \[[#26](https://github.com/lingcage/lingcage/pull/26)\] Replace PM1 block with ACPI shutdown
+  device: an x86_64 guest is a hardware-reduced ACPI machine, powered off through the shutdown
+  device at port 0x600. `devices::pm1` is removed, breaking the 0.2.0 API. A snapshot holding the
+  PM1 block is refused on restore.
 
 ### Fixed
 
