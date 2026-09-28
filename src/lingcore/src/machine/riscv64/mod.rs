@@ -100,13 +100,17 @@ pub(in crate::machine) fn layout(size: u64) -> Vec<(u64, u64)> {
     vec![(RAM_AT, size)]
 }
 
-/// Load the kernel and the initramfs named by `config` into `ram`.
+/// Load the kernel and the initramfs named by `config` into `ram`. A
+/// firmware is refused, this machine boots through none.
 pub(in crate::machine) fn load(config: &Config, ram: &GuestRam) -> Result<Loaded> {
-    let Payload::Kernel {
-        image,
-        initrd,
-        cmdline,
-    } = &config.payload;
+    let (image, initrd, cmdline) = match &config.payload {
+        Payload::Kernel {
+            image,
+            initrd,
+            cmdline,
+        } => (image, initrd, cmdline),
+        Payload::Firmware { .. } => return Err(Error::NoFirmware),
+    };
     let mut image = File::open(image).map_err(Error::Image)?;
     let kernel = boot::load_kernel(ram, RAM_AT, &mut image)?;
     let initrd = match initrd {

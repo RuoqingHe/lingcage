@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Assembly of an x86_64 guest. The memory map, the bzImage, MP and
-//! ACPI tables, and the vCPUs, with vCPU 0 entered in long mode. The
-//! `cfg` is on the declaration in `machine/mod.rs`.
+//! ACPI tables, and the vCPUs, with vCPU 0 entered in long mode. A
+//! firmware is entered in protected mode instead, by the PVH protocol.
+//! The `cfg` is on the declaration in `machine/mod.rs`.
 
 /// ACPI tables in guest RAM.
 mod acpi;
@@ -93,8 +94,13 @@ pub(in crate::machine) fn virtio_line(slot: u8) -> Option<u8> {
 /// Guest address of the VM generation ID, below the RSDP.
 pub(in crate::machine) const GENID_AT: u64 = acpi::GENID_AT;
 
-/// Kernel as left in RAM by `load`. Boot parameters name the initramfs.
-pub(in crate::machine) type Loaded = boot::Kernel;
+/// Image left in RAM by `load`.
+pub(in crate::machine) enum Loaded {
+    /// Kernel, boot parameters name the initramfs.
+    Kernel(boot::Kernel),
+    /// Firmware, with the entry of the PVH protocol.
+    Firmware(u64),
+}
 
 /// Returns the guest ranges occupied by `size` bytes of RAM, up to
 /// `MMIO_HOLE` and the rest starting from `HIGH_RAM`.
@@ -107,13 +113,20 @@ pub(in crate::machine) fn layout(size: u64) -> Vec<(u64, u64)> {
 }
 
 /// Load the kernel and the initramfs named by `config` into `ram`, then
-/// write boot parameters and the MP table.
+/// write boot parameters and the MP table. A firmware is loaded alone,
+/// it finds the processors in the ACPI tables `enter` writes.
 pub(in crate::machine) fn load(config: &Config, ram: &GuestRam) -> Result<Loaded> {
-    let Payload::Kernel {
-        image,
-        initrd,
-        cmdline,
-    } = &config.payload;
+    let (image, initrd, cmdline) = match &config.payload {
+        Payload::Kernel {
+            image,
+            initrd,
+            cmdline,
+        } => (image, initrd, cmdline),
+        Payload::Firmware { image } => {
+            let mut image = File::open(image).map_err(Error::Image)?;
+            return Ok(Loaded::Firmware(boot::load_firmware(ram, &mut image)?));
+        }
+    };
     let mut image = File::open(image).map_err(Error::Image)?;
     let kernel = boot::load_kernel(ram, &mut image)?;
     let initrd = match initrd {
@@ -125,7 +138,7 @@ pub(in crate::machine) fn load(config: &Config, ram: &GuestRam) -> Result<Loaded
     };
     boot::write_boot_params(ram, &kernel, cmdline, initrd)?;
     mptable::write(ram, config.vcpus)?;
-    Ok(kernel)
+    Ok(Loaded::Kernel(kernel))
 }
 
 /// Create the irqchip, then the vCPUs counted by `config` with their
@@ -162,7 +175,8 @@ where
 
 /// Write the ACPI tables and enter vCPU 0 of `vcpus` at `kernel` in
 /// long mode. The tables name devices on the bus with their lines, so
-/// command line carries no `virtio_mmio.device=` fragments.
+/// command line carries no `virtio_mmio.device=` fragments. A firmware
+/// is entered in protected mode, with the start info naming the RSDP.
 pub(in crate::machine) fn enter<V: Vcpu>(
     ram: &GuestRam,
     config: &Config,
@@ -193,7 +207,14 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 .collect(),
         },
     )?;
-    boot::enter_long_mode(ram, &mut vcpus[usize::from(BOOT_VCPU)], kernel)?;
+    let first = &mut vcpus[usize::from(BOOT_VCPU)];
+    match kernel {
+        Loaded::Kernel(kernel) => boot::enter_long_mode(ram, first, kernel)?,
+        Loaded::Firmware(entry) => {
+            boot::write_start_info(ram, acpi::POINTER_AT)?;
+            boot::enter_protected_mode(ram, first, *entry)?;
+        }
+    }
     Ok(())
 }
 
@@ -538,6 +559,72 @@ mod tests {
         ];
         let (exit, _) = run_on_ports("shutdown-reset", &program);
         assert_eq!(exit, VmExit::Reboot, "guest ran past the reset");
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_firmware_entered_by_pvh_protocol() {
+        // Make sure a firmware runs 32-bit code with the start info at `ebx`.
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use crate::boot::pvh::tests::firmware;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        /// Sink for the test to read back after the run.
+        #[derive(Clone)]
+        struct Tap(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Tap {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 32-bit code. It sends the first byte of the start info at `ebx`,
+        // then writes a power-off to the shutdown device.
+        let program = [
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0x8a, 0x03, // mov al, [ebx]
+            0xee, // out dx, al
+            0xba, 0x00, 0x06, 0x00, 0x00, // mov edx, 0x600
+            0xb0, 0x34, // mov al, 0x34
+            0xee, // out dx, al
+            0xf4, // hlt
+        ];
+        let image = std::env::temp_dir().join(format!("lingcore-firmware-{}", std::process::id()));
+        std::fs::write(&image, firmware(&program, 0x10_0000, Some(0x10_0000)))
+            .expect("write the firmware image");
+
+        let console = Tap(Arc::new(Mutex::new(Vec::new())));
+        let config = Config {
+            vcpus: 1,
+            // With `Trap` a syscall missed by the allowlists ends the test with
+            // `SIGSYS`.
+            confine: Some(Refusal::Trap),
+            payload: Payload::Firmware {
+                image: image.clone(),
+            },
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let mut machine = Machine::new(&hv, &config, console.clone()).expect("assemble the guest");
+        std::fs::remove_file(&image).expect("remove the firmware image");
+
+        machine.start().expect("start");
+        assert_eq!(machine.wait().expect("run"), VmExit::Shutdown);
+        // Magic of the start info opens with 0x78.
+        assert_eq!(
+            console.0.lock().unwrap().as_slice(),
+            [0x78],
+            "firmware read another byte"
+        );
     }
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]

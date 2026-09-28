@@ -115,15 +115,19 @@ pub enum Error {
     /// Failed to allocate guest RAM.
     #[error("failed to allocate guest RAM")]
     Mem(#[from] crate::mem::Error),
-    /// Failed to load or enter the kernel.
-    #[error("failed to load kernel")]
+    /// Failed to load or enter the kernel or firmware.
+    #[error("failed to load kernel or firmware")]
     Boot(#[from] crate::boot::Error),
     /// Failed to place a device on the bus.
     #[error("failed to place devices")]
     Devices(#[from] crate::devices::Error),
-    /// Failed to open or read the kernel image.
-    #[error("failed to read kernel image")]
+    /// Failed to open or read the kernel, initramfs or firmware image.
+    #[error("failed to read guest image")]
     Image(#[source] std::io::Error),
+    /// `Payload::Firmware` on an architecture which boots through none.
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[error("no firmware boot on this architecture")]
+    NoFirmware,
     /// Failed to open or read the entropy source file.
     #[error("failed to open entropy source")]
     Entropy(#[source] std::io::Error),
@@ -378,6 +382,12 @@ pub enum Payload {
         initrd: Option<PathBuf>,
         /// Kernel command line.
         cmdline: String,
+    },
+    /// ELF firmware loaded into RAM and entered by the PVH protocol, x86_64
+    /// only.
+    Firmware {
+        /// Firmware image path.
+        image: PathBuf,
     },
 }
 
@@ -822,8 +832,9 @@ impl<H: Hypervisor> Machine<H> {
         if config.vcpus == 0 {
             return Err(Error::NoVcpus);
         }
-        let Payload::Kernel { image, .. } = &config.payload;
-        if entry == Entry::Boot && image.as_os_str().is_empty() {
+        if entry == Entry::Boot
+            && matches!(&config.payload, Payload::Kernel { image, .. } if image.as_os_str().is_empty())
+        {
             return Err(Error::NoKernel);
         }
         if config.disks.len() > DISKS {
@@ -865,13 +876,20 @@ impl<H: Hypervisor> Machine<H> {
             Entry::Boot => Some(load(config, &ram)?),
             Entry::Restored => None,
         };
-        match entry {
-            Entry::Boot => info!(
+        match (entry, &config.payload) {
+            (Entry::Boot, Payload::Kernel { image, .. }) => info!(
                 "kernel loaded from {}, {:.1} ms",
                 image.display(),
                 since(assembled)
             ),
-            Entry::Restored => info!("RAM cloned from a template, {:.1} ms", since(assembled)),
+            (Entry::Boot, Payload::Firmware { image }) => info!(
+                "firmware loaded from {}, {:.1} ms",
+                image.display(),
+                since(assembled)
+            ),
+            (Entry::Restored, _) => {
+                info!("RAM cloned from a template, {:.1} ms", since(assembled))
+            }
         }
 
         // The irqchip goes into the kernel together with vCPUs. Devices come
@@ -2025,6 +2043,30 @@ mod tests {
                 Err(Error::NoKernel)
             ));
         }
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    #[test]
+    fn test_reject_firmware() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        // This machine boots through no firmware, so the image is not read.
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            payload: Payload::Firmware {
+                image: PathBuf::from("/nonexistent/firmware"),
+            },
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Machine::new(&hv, &config, Vec::new()),
+            Err(Error::NoFirmware)
+        ));
     }
 
     #[test]
