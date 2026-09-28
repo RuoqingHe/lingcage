@@ -91,29 +91,51 @@ fn descriptor(seg: &SegRegVal) -> u64 {
         | (limit & 0xffff)
 }
 
-/// Write the GDT and an empty one-entry IDT. Returns code, data and TSS
-/// segments in selector order. Note that an exception before the kernel
-/// installs its own IDT would triple fault.
-fn write_tables(ram: &GuestRam) -> Result<[SegRegVal; 3]> {
-    let seg = |slot: u16, attr: u16| SegRegVal {
+/// Returns the segment of GDT slot `slot` with `attr` and `limit`, its
+/// base is zero.
+fn segment(slot: u16, attr: u16, limit: u32) -> SegRegVal {
+    SegRegVal {
         base: 0,
-        limit: FLAT_LIMIT,
+        limit,
         selector: slot * size_of::<u64>() as u16,
         attr,
-    };
-    // Slot 0 is the null descriptor.
-    let segs = [seg(1, CODE_ATTR), seg(2, DATA_ATTR), seg(3, TSS_ATTR)];
+    }
+}
 
+/// Write the GDT holding `segs` and an empty one-entry IDT. `segs` are
+/// code, data and TSS segments in selector order. Note that an exception
+/// before the kernel installs its own IDT would triple fault.
+fn write_tables(ram: &GuestRam, segs: &[SegRegVal; 3]) -> Result<()> {
+    // Slot 0 is the null descriptor.
     let mut table = [0u8; (1 + 3) * size_of::<u64>()];
     let (slots, _) = table.as_chunks_mut::<{ size_of::<u64>() }>();
-    for (slot, seg) in slots.iter_mut().skip(1).zip(&segs) {
+    for (slot, seg) in slots.iter_mut().skip(1).zip(segs) {
         *slot = descriptor(seg).to_le_bytes();
     }
     ram.write(GDT, &table).map_err(|_| Error::NoRoomForTables)?;
     ram.write(IDT, &0u64.to_le_bytes())
-        .map_err(|_| Error::NoRoomForTables)?;
+        .map_err(|_| Error::NoRoomForTables)
+}
 
-    Ok(segs)
+/// Returns the descriptor table registers naming the GDT and the IDT
+/// written by `write_tables`.
+fn tables() -> [(DtReg, DtRegVal); 2] {
+    [
+        (
+            DtReg::Gdt,
+            DtRegVal {
+                base: GDT,
+                limit: GDT_LIMIT,
+            },
+        ),
+        (
+            DtReg::Idt,
+            DtRegVal {
+                base: IDT,
+                limit: size_of::<u64>() as u16 - 1,
+            },
+        ),
+    ]
 }
 
 /// Write page tables which identity-map the low 1 GiB with 2 MiB pages.
@@ -138,7 +160,10 @@ fn write_page_tables(ram: &GuestRam) -> Result<u64> {
 /// with `BOOT_PARAMS` in `rsi` as required by the boot protocol. Tables
 /// are written to `ram` first.
 pub fn enter_long_mode<V: Vcpu>(ram: &GuestRam, vcpu: &mut V, kernel: &Kernel) -> Result<()> {
-    let [code, data, tss] = write_tables(ram)?;
+    let code = segment(1, CODE_ATTR, FLAT_LIMIT);
+    let data = segment(2, DATA_ATTR, FLAT_LIMIT);
+    let tss = segment(3, TSS_ATTR, FLAT_LIMIT);
+    write_tables(ram, &[code, data, tss])?;
     let top = write_page_tables(ram)?;
 
     // Mode bits are added on top of reset values of CR0, CR4 and EFER.
@@ -161,22 +186,7 @@ pub fn enter_long_mode<V: Vcpu>(ram: &GuestRam, vcpu: &mut V, kernel: &Kernel) -
             (SegReg::Ss, data),
             (SegReg::Tr, tss),
         ],
-        &[
-            (
-                DtReg::Gdt,
-                DtRegVal {
-                    base: GDT,
-                    limit: GDT_LIMIT,
-                },
-            ),
-            (
-                DtReg::Idt,
-                DtRegVal {
-                    base: IDT,
-                    limit: size_of::<u64>() as u16 - 1,
-                },
-            ),
-        ],
+        &tables(),
     )
     .map_err(Error::Vcpu)?;
 
