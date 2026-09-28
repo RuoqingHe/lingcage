@@ -20,6 +20,7 @@ command line. API documentation is on [docs.rs](https://docs.rs/lingcore).
 - Guest memory, held as vm-memory regions (`mem`).
 - Direct kernel boot, a bzImage with ACPI tables on x86_64, an Image with device tree on aarch64 and
   riscv64 (`boot`, `acpi`, `fdt`).
+- Firmware boot on x86_64, an ELF entered by the PVH protocol (`boot`).
 - Minimal device model, serial port and virtio block, filesystem, console, network and vsock devices
   (`devices`, `virtio`, `netstack`).
 - Metadata service answering a document of the caller behind the network device (`mmds`).
@@ -139,6 +140,10 @@ When stdin is not a terminal, it is forwarded to the guest until EOF:
 ```console
 $ lingcore --kernel bzImage --initrd initramfs.cpio.gz --vcpus 2 --memory 1G
 ```
+
+With `--firmware` the guest boots an ELF firmware by the PVH protocol in place of a kernel. It takes
+a firmware with a PVH entry note, such as EDK II's `CLOUDHV.fd`; raw flash images without a PVH
+entry are refused.
 
 `lingcore --help` lists the flags and exit codes.
 

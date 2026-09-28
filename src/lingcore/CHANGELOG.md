@@ -49,6 +49,10 @@
   `boot::load_firmware` loads an ELF naming a PVH entry, `boot::write_start_info` writes the start
   info naming the memory map and the RSDP, and `boot::enter_protected_mode` enters the firmware.
   `boot::Error` takes `NotFirmware`, `FirmwareLoad` and `ProtectedMode`.
+- \[[#27](https://github.com/lingcage/lingcage/pull/27)\] Add firmware boot to x86_64 guest:
+  `Payload::Firmware` names the firmware booted in place of a kernel, and `--firmware` takes it,
+  refusing `--kernel`, `--initrd` and `--cmdline` beside it. `machine::Error` takes `NoFirmware` on
+  aarch64 and riscv64.
 
 ### Changed
 

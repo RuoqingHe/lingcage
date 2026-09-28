@@ -126,6 +126,13 @@ mod imp {
                    needed with --restore",
         },
         Flag {
+            name: "firmware",
+            value: "F",
+            required: false,
+            help: "firmware image booted in place of a kernel, an ELF entered by the PVH \
+                   protocol, x86_64 only",
+        },
+        Flag {
             name: "initrd",
             value: "I",
             required: false,
@@ -614,9 +621,20 @@ mod imp {
         // A clone reads its kernel out of the RAM image, so only a boot
         // needs the file.
         let kernel = parsed.value("kernel").unwrap_or_default();
-        if kernel.is_empty() && parsed.value("restore").is_none() {
+        let firmware = parsed.value("firmware").map(PathBuf::from);
+        if kernel.is_empty() && firmware.is_none() && parsed.value("restore").is_none() {
             return Err(usage_err(
-                "--kernel is needed unless --restore is given".to_string(),
+                "--kernel or --firmware is needed unless --restore is given".to_string(),
+            ));
+        }
+        // Firmware boots without the kernel, initramfs or command line.
+        if firmware.is_some()
+            && (!kernel.is_empty()
+                || parsed.value("initrd").is_some()
+                || parsed.value("cmdline").is_some())
+        {
+            return Err(usage_err(
+                "--firmware takes no --kernel, --initrd or --cmdline".to_string(),
             ));
         }
         let mut shares = Vec::new();
@@ -685,13 +703,16 @@ mod imp {
             None => return Err(usage_err("--vsock needs --channel".to_string())),
         };
         let mut config = Config {
-            payload: Payload::Kernel {
-                image: PathBuf::from(kernel),
-                initrd: parsed.value("initrd").map(PathBuf::from),
-                cmdline: parsed
-                    .value("cmdline")
-                    .unwrap_or("console=ttyS0")
-                    .to_string(),
+            payload: match firmware {
+                Some(image) => Payload::Firmware { image },
+                None => Payload::Kernel {
+                    image: PathBuf::from(kernel),
+                    initrd: parsed.value("initrd").map(PathBuf::from),
+                    cmdline: parsed
+                        .value("cmdline")
+                        .unwrap_or("console=ttyS0")
+                        .to_string(),
+                },
             },
             balloon: parsed.value("balloon").is_some(),
             channel,
@@ -1291,6 +1312,7 @@ mod imp {
         fn test_help_lists_flags_and_exit_codes() {
             let help = cli_help();
             assert!(help.contains("--kernel K"), "help: {help}");
+            assert!(help.contains("--firmware F"), "help: {help}");
             assert!(help.contains("[--verbose]"), "help: {help}");
             assert!(help.contains("124"), "help: {help}");
         }
@@ -1386,6 +1408,34 @@ mod imp {
                 .collect();
             let channel = config_of(&parse(&args).unwrap()).unwrap().channel.unwrap();
             assert!(matches!(channel.ports, Ports::Named(ports) if ports.len() == 1));
+        }
+
+        #[test]
+        fn test_firmware_in_place_of_kernel() {
+            let args: Vec<String> = ["--firmware", "CLOUDHV.fd", "--disk", "disk.raw"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let config = config_of(&parse(&args).unwrap()).unwrap();
+            assert!(matches!(
+                config.payload,
+                Payload::Firmware { image } if image == std::path::Path::new("CLOUDHV.fd")
+            ));
+        }
+
+        #[test]
+        fn test_reject_kernel_beside_firmware() {
+            for flag in ["--kernel=bzImage", "--initrd=initrd.img", "--cmdline=quiet"] {
+                let args: Vec<String> = ["--firmware", "CLOUDHV.fd", flag]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let outcome = config_of(&parse(&args).unwrap());
+                assert!(
+                    matches!(outcome, Err(CliError::Usage { .. })),
+                    "{flag} taken beside a firmware"
+                );
+            }
         }
 
         #[test]

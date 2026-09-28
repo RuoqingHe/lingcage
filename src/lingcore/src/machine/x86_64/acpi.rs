@@ -23,7 +23,7 @@ use crate::mem::GuestRam;
 /// Address of the RSDP, start of the window scanned by
 /// `acpi_find_root_pointer` (`ACPI_HI_RSDP_WINDOW_BASE` in
 /// `include/acpi/acconfig.h`).
-const POINTER_AT: u64 = 0x000e_0000;
+pub const POINTER_AT: u64 = 0x000e_0000;
 
 /// Start of the tables, above the kilobyte of MP table at 0x9fc00.
 const TABLES_AT: u64 = 0x000a_0000;
