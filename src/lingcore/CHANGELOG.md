@@ -45,6 +45,10 @@
 - \[[#26](https://github.com/lingcage/lingcage/pull/26)\] Add ACPI shutdown device:
   `devices::shutdown::Shutdown` takes the sleep and reset requests of a hardware-reduced ACPI
   machine at one port.
+- \[[#27](https://github.com/lingcage/lingcage/pull/27)\] Add PVH firmware boot:
+  `boot::load_firmware` loads an ELF naming a PVH entry, `boot::write_start_info` writes the start
+  info naming the memory map and the RSDP, and `boot::enter_protected_mode` enters the firmware.
+  `boot::Error` takes `NotFirmware`, `FirmwareLoad` and `ProtectedMode`.
 
 ### Changed
 

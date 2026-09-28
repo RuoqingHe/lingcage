@@ -4,9 +4,11 @@
 
 //! Entering long mode on direct boot. GDT, an empty IDT and page tables
 //! which identity-map the low 1 GiB are written to low memory, then
-//! vCPU is set up to run 64-bit code at kernel entry.
+//! vCPU is set up to run 64-bit code at kernel entry. A firmware is
+//! entered in protected mode instead, on the same tables without paging.
 
 use crate::boot::bzimage::{BOOT_PARAMS, Error, Kernel, Result};
+use crate::boot::pvh::START_INFO;
 use crate::hv::arch::{DtReg, DtRegVal, Reg, SReg, SegReg, SegRegVal};
 use crate::hv::vcpu::Vcpu;
 use crate::mem::GuestRam;
@@ -36,6 +38,16 @@ const DATA_ATTR: u16 = 0xc093;
 
 /// TSS access rights: present, busy 64-bit TSS.
 const TSS_ATTR: u16 = 0x808b;
+
+/// Code segment access rights in protected mode: present, DPL 0,
+/// execute/read, 32-bit default.
+const CODE_32_ATTR: u16 = 0xc09b;
+
+/// TSS access rights in protected mode: present, busy 32-bit TSS.
+const TSS_32_ATTR: u16 = 0x008b;
+
+/// Limit of a 32-bit TSS without I/O permission bitmap.
+const TSS_32_LIMIT: u32 = 0x67;
 
 /// GDT limit, four descriptors including the null one, minus one byte.
 const GDT_LIMIT: u16 = 4 * size_of::<u64>() as u16 - 1;
@@ -198,6 +210,40 @@ pub fn enter_long_mode<V: Vcpu>(ram: &GuestRam, vcpu: &mut V, kernel: &Kernel) -
         (Reg::Rflags, RFLAGS_RESET),
     ])
     .map_err(Error::Vcpu)
+}
+
+/// Set up `vcpu` to run 32-bit code at `entry` in protected mode without
+/// paging, with `START_INFO` in `rbx` as required by the PVH protocol.
+/// Tables are written to `ram` first.
+pub fn enter_protected_mode<V: Vcpu>(ram: &GuestRam, vcpu: &mut V, entry: u64) -> Result<()> {
+    let code = segment(1, CODE_32_ATTR, FLAT_LIMIT);
+    let data = segment(2, DATA_ATTR, FLAT_LIMIT);
+    let tss = segment(3, TSS_32_ATTR, TSS_32_LIMIT);
+    write_tables(ram, &[code, data, tss])?;
+
+    // The protocol wants `CR0` with only protected mode enabled, so the
+    // reset value is not kept.
+    vcpu.set_sregs(
+        &[(SReg::Cr0, CR0_PE), (SReg::Cr4, 0)],
+        &[
+            (SegReg::Cs, code),
+            (SegReg::Ds, data),
+            (SegReg::Es, data),
+            (SegReg::Fs, data),
+            (SegReg::Gs, data),
+            (SegReg::Ss, data),
+            (SegReg::Tr, tss),
+        ],
+        &tables(),
+    )
+    .map_err(Error::ProtectedMode)?;
+
+    vcpu.set_regs(&[
+        (Reg::Rip, entry),
+        (Reg::Rbx, START_INFO),
+        (Reg::Rflags, RFLAGS_RESET),
+    ])
+    .map_err(Error::ProtectedMode)
 }
 
 #[cfg(test)]

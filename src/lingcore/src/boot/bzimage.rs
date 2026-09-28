@@ -22,7 +22,7 @@ use crate::mem::GuestRam;
 
 /// Load address of the protected-mode kernel, 1 MiB as fixed by Linux
 /// x86 boot protocol.
-const LOAD_ADDRESS: u64 = 0x10_0000;
+pub(in crate::boot) const LOAD_ADDRESS: u64 = 0x10_0000;
 
 /// Guest address to write the `boot_params` page.
 pub(crate) const BOOT_PARAMS: u64 = 0x7000;
@@ -42,7 +42,7 @@ const PAGE: u64 = 0x1000;
 const INITRD_ADDR_MAX_DEFAULT: u32 = 0x37ff_ffff;
 
 /// e820 entry type for usable RAM.
-const E820_RAM: u32 = 1;
+pub(in crate::boot) const E820_RAM: u32 = 1;
 
 /// `type_of_loader` for a loader without assigned ID.
 const LOADER_OTHER: u8 = 0xff;
@@ -64,7 +64,7 @@ const KERNEL_ALIGNMENT: u32 = 0x0100_0000;
 /// Offset of the 64-bit entry point from the start of a loaded bzImage.
 const ENTRY_64: u64 = 0x200;
 
-/// Errors thrown while loading a kernel.
+/// Errors thrown while loading a kernel or firmware.
 #[derive(Debug, Error)]
 pub enum Error {
     /// Image is not a bzImage accepted by the loader.
@@ -95,6 +95,16 @@ pub enum Error {
     /// vCPU refused the long mode state.
     #[error("vCPU refused the long mode state")]
     Vcpu(#[source] crate::hv::Error),
+    /// Image is not an ELF naming an entry of the PVH protocol.
+    #[error("firmware image is not an ELF with a PVH entry")]
+    NotFirmware,
+    /// A segment of the firmware was not loaded. Guest RAM does not cover
+    /// the address it names, or the image is shorter than its headers say.
+    #[error("failed to load firmware into guest RAM")]
+    FirmwareLoad,
+    /// vCPU refused the protected mode state.
+    #[error("vCPU refused the protected mode state")]
+    ProtectedMode(#[source] crate::hv::Error),
 }
 
 /// Result alias for kernel loading.
@@ -221,7 +231,7 @@ where
 
 /// Returns `(addr, size)` ranges of `ram` to be reported as usable, with
 /// `LOW_MEMORY_END..LOAD_ADDRESS` excluded.
-fn ram_ranges(ram: &GuestRam) -> Vec<(u64, u64)> {
+pub(in crate::boot) fn ram_ranges(ram: &GuestRam) -> Vec<(u64, u64)> {
     let mut ranges = Vec::new();
     for region in ram.regions() {
         let (start, end) = (region.gpa, region.gpa + region.size);
