@@ -37,6 +37,12 @@ pub enum Error {
     },
     #[error("failed to encode or decode device state")]
     State,
+    /// A snapshot holds state of a device of `kind` not on the bus.
+    #[error("snapshot holds state of a {kind} device not on the bus")]
+    MissingDevice {
+        /// Kind of the device missing from the bus.
+        kind: String,
+    },
     /// `Blob::kind` is another kind of device.
     #[error("state of {found} device restored into {wanted} device")]
     WrongState {

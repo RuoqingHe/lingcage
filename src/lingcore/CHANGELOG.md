@@ -59,6 +59,8 @@
   `Config::rtc`, a `Switch`, places the clock at port 0x70, and `Switch::Auto` places it for a
   firmware. `--rtc` takes `on`, `off` or `auto`. `machine::Error` takes `NoDevice` on aarch64 and
   riscv64.
+- \[[#28](https://github.com/lingcage/lingcage/pull/28)\] Add `devices::Error::MissingDevice`:
+  restoring a snapshot holding state of a device absent from the bus names the device kind.
 
 ### Changed
 
