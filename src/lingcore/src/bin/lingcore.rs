@@ -34,7 +34,7 @@ mod imp {
     use lingcore::machine::snapshot::Snapshot;
     use lingcore::machine::{
         Channel, Config, Disk, Link, Machine, MetadataConfig, Network, Payload, Ports, Rate, Share,
-        control,
+        Switch, control,
     };
     use lingcore::seccomp::Refusal;
 
@@ -131,6 +131,12 @@ mod imp {
             required: false,
             help: "firmware image booted in place of a kernel, an ELF entered by the PVH \
                    protocol, x86_64 only",
+        },
+        Flag {
+            name: "rtc",
+            value: "on|off|auto",
+            required: false,
+            help: "CMOS clock at port 0x70, x86_64 only, auto places it for a firmware",
         },
         Flag {
             name: "initrd",
@@ -558,6 +564,17 @@ mod imp {
         Ok(disk)
     }
 
+    /// Parse the value of flag `name` switching a fixed device, `on`, `off`
+    /// or `auto`. No value is `auto`.
+    fn parse_switch(name: &str, text: Option<&str>) -> std::result::Result<Switch, String> {
+        match text {
+            None | Some("auto") => Ok(Switch::Auto),
+            Some("on") => Ok(Switch::On),
+            Some("off") => Ok(Switch::Off),
+            Some(text) => Err(format!("invalid --{name} {text}, use on, off or auto")),
+        }
+    }
+
     /// Parse a count above zero. A K, M or G suffix is taken.
     fn parse_count(text: &str) -> Option<u64> {
         parse_scaled(text, &[('k', 1 << 10), ('m', 1 << 20), ('g', 1 << 30)], 1).filter(|n| *n > 0)
@@ -725,6 +742,7 @@ mod imp {
             shares,
             ports,
             confine: Some(Refusal::Trap),
+            rtc: parse_switch("rtc", parsed.value("rtc")).map_err(usage_err)?,
             ..Default::default()
         };
         if let Some(memory) = parsed.value("memory") {
@@ -1436,6 +1454,25 @@ mod imp {
                     "{flag} taken beside a firmware"
                 );
             }
+        }
+
+        #[test]
+        fn test_switches_of_fixed_devices() {
+            let args: Vec<String> = ["--kernel", "bzImage", "--rtc=on"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let config = config_of(&parse(&args).unwrap()).unwrap();
+            assert_eq!(config.rtc, Switch::On);
+
+            let args: Vec<String> = ["--kernel", "bzImage", "--rtc=maybe"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(matches!(
+                config_of(&parse(&args).unwrap()),
+                Err(CliError::Usage { .. })
+            ));
         }
 
         #[test]

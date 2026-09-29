@@ -128,6 +128,11 @@ pub enum Error {
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     #[error("no firmware boot on this architecture")]
     NoFirmware,
+    /// A `Switch` of `Config` is `On` for a device this architecture has
+    /// none of.
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[error("no {0} on this architecture")]
+    NoDevice(&'static str),
     /// Failed to open or read the entropy source file.
     #[error("failed to open entropy source")]
     Entropy(#[source] std::io::Error),
@@ -402,6 +407,30 @@ impl Default for Payload {
     }
 }
 
+/// Placement switch of an optional device of the machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Switch {
+    /// Placed for a firmware and not for a kernel.
+    #[default]
+    Auto,
+    /// Placed.
+    On,
+    /// Not placed.
+    Off,
+}
+
+impl Switch {
+    /// Returns whether the device is placed for `payload`.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn placed(self, payload: &Payload) -> bool {
+        match self {
+            Switch::Auto => matches!(payload, Payload::Firmware { .. }),
+            Switch::On => true,
+            Switch::Off => false,
+        }
+    }
+}
+
 /// Guest configuration which a `Machine` is assembled from.
 ///
 /// `payload` has no usable default, a kernel with an empty image path is
@@ -428,6 +457,9 @@ pub struct Config {
     pub vcpus: u16,
     /// Payload of the guest.
     pub payload: Payload,
+    /// CMOS clock, x86_64 only. A guest reads the date and time of the host
+    /// from it.
+    pub rtc: Switch,
     /// Files backing the disks of the guest, in the order the guest sees
     /// them. At most `DISKS` of them.
     pub disks: Vec<Disk>,
@@ -454,6 +486,7 @@ impl Default for Config {
             memory: DEFAULT_MEMORY,
             vcpus: 1,
             payload: Payload::default(),
+            rtc: Switch::Auto,
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),
@@ -837,6 +870,10 @@ impl<H: Hypervisor> Machine<H> {
         {
             return Err(Error::NoKernel);
         }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if config.rtc == Switch::On {
+            return Err(Error::NoDevice("CMOS clock"));
+        }
         if config.disks.len() > DISKS {
             return Err(Error::TooManyDisks(config.disks.len()));
         }
@@ -900,7 +937,7 @@ impl<H: Hypervisor> Machine<H> {
         let mut bus = Bus::new();
         let line = vm.create_irq_sender(COM1_IRQ)?;
         let uart = Shared::new(Serial::new(console).on_line(Box::new(line)));
-        place_fixed(&mut bus, uart.clone())?;
+        place_fixed(&mut bus, uart.clone(), config)?;
 
         // The identifier goes into RAM before the description, which names
         // its address. A cloned guest gets a fresh one from `restore`.
@@ -2043,6 +2080,47 @@ mod tests {
                 Err(Error::NoKernel)
             ));
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_switch_auto_follows_payload() {
+        let kernel = Payload::default();
+        let firmware = Payload::Firmware {
+            image: PathBuf::from("firmware"),
+        };
+        assert!(!Switch::Auto.placed(&kernel), "placed for a kernel");
+        assert!(Switch::Auto.placed(&firmware), "not placed for a firmware");
+        for payload in [&kernel, &firmware] {
+            assert!(Switch::On.placed(payload));
+            assert!(!Switch::Off.placed(payload));
+        }
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    #[test]
+    fn test_reject_cmos_clock() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            rtc: Switch::On,
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Machine::new(&hv, &config, Vec::new()),
+            Err(Error::NoDevice(_))
+        ));
     }
 
     #[cfg(all(

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
 use lingcore::hv::vcpu::VmExit;
-use lingcore::machine::{Channel, Config, Machine, Payload, Ports, State};
+use lingcore::machine::{Channel, Config, Machine, Payload, Ports, State, Switch};
 use lingcore::seccomp::Refusal;
 
 use crate::error::{Error, Result};
@@ -544,6 +544,7 @@ fn assemble(
             initrd: None,
             cmdline: String::new(),
         },
+        rtc: Switch::Auto,
         disks: Vec::new(),
         shares: Vec::new(),
         ports: Vec::new(),

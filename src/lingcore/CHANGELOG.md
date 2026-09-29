@@ -55,6 +55,10 @@
   aarch64 and riscv64.
 - \[[#28](https://github.com/lingcage/lingcage/pull/28)\] Add CMOS clock: `devices::cmos::Cmos`
   answers the date and time of the host in UTC at an index port and a data port.
+- \[[#28](https://github.com/lingcage/lingcage/pull/28)\] Add CMOS clock to x86_64 guest:
+  `Config::rtc`, a `Switch`, places the clock at port 0x70, and `Switch::Auto` places it for a
+  firmware. `--rtc` takes `on`, `off` or `auto`. `machine::Error` takes `NoDevice` on aarch64 and
+  riscv64.
 
 ### Changed
 

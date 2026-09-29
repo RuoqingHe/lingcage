@@ -16,7 +16,7 @@ use acpi_tables::sdt::Sdt;
 use acpi_tables::xsdt::XSDT;
 use acpi_tables::{Aml, aml};
 
-use crate::devices::shutdown;
+use crate::devices::{cmos, shutdown};
 use crate::machine::{Error, Result};
 use crate::mem::GuestRam;
 
@@ -82,10 +82,14 @@ const CONSOLE_HARDWARE: &str = "PNP0501";
 /// Path of the sleep state package, read by `acpi_get_sleep_type_data`.
 const SOFT_OFF_PATH: &str = "\\_S5_";
 
-/// `IAPC_BOOT_ARCH` with no VGA and no CMOS RTC, since neither of them
-/// is on the bus (ACPI 6.5, table 5.10). Bit 1, the 8042, stays clear,
-/// the command port is placed but a keyboard controller is not.
-const BOOT_ARCHITECTURE: u16 = (1 << 2) | (1 << 5);
+/// `IAPC_BOOT_ARCH` bit of no VGA, which is not on the bus (ACPI 6.5,
+/// table 5.10). Bit 1, the 8042, stays clear, the command port is placed
+/// but a keyboard controller is not.
+const NO_VGA: u16 = 1 << 2;
+
+/// `IAPC_BOOT_ARCH` bit of no CMOS RTC, set unless the clock is on the
+/// bus.
+const NO_CMOS_RTC: u16 = 1 << 5;
 
 /// One device named by the DSDT, with resources carried by its `_CRS`.
 ///
@@ -111,6 +115,8 @@ pub struct Parts {
     /// Port of the shutdown device, named as sleep control and sleep
     /// status register.
     pub sleep: u16,
+    /// Set if the CMOS clock is on the bus.
+    pub rtc: bool,
     /// Port the reset register writes to.
     pub reset_port: u16,
     /// Value carried by the reset register.
@@ -247,7 +253,11 @@ fn lay_machine(laying: &mut Laying, namespace: u64, parts: &Parts) -> Result<u64
     );
     table.sleep_control_reg = sleep;
     table.sleep_status_reg = sleep;
-    table.iapc_boot_arch = BOOT_ARCHITECTURE.into();
+    let clock = if parts.rtc { 0 } else { NO_CMOS_RTC };
+    table.iapc_boot_arch = (NO_VGA | clock).into();
+    if parts.rtc {
+        table.century = cmos::CENTURY;
+    }
     table.reset_reg = GAS::new(
         AddressSpace::SystemIo,
         u8::BITS as u8,
@@ -353,6 +363,7 @@ mod tests {
             genid: GENID_AT,
             events: 9,
             sleep: 0x600,
+            rtc: false,
             reset_port: 0x64,
             reset_value: 0xfe,
             console: Named {
@@ -512,6 +523,41 @@ mod tests {
             u64::from(parts.reset_port)
         );
         assert_eq!(read(&ram, machine + RESET_VALUE, 1)[0], parts.reset_value);
+    }
+
+    #[test]
+    fn test_fadt_reports_cmos_clock() {
+        // `CENTURY`, one byte at offset 108 of the FADT, then `IAPC_BOOT_ARCH`.
+        const CENTURY_AT: u64 = 108;
+        const BOOT_ARCH: u64 = 109;
+        for rtc in [false, true] {
+            let ram = ram();
+            let parts = Parts { rtc, ..parts() };
+            lay(&ram, &parts).expect("lay tables");
+            let machine = machine_table(&ram);
+            let flags = u16::from_le_bytes(
+                read(&ram, machine + BOOT_ARCH, 2)
+                    .try_into()
+                    .expect("two bytes"),
+            );
+            assert_eq!(
+                flags & NO_CMOS_RTC == 0,
+                rtc,
+                "CMOS RTC reported {} with the clock {}",
+                if flags & NO_CMOS_RTC == 0 {
+                    "present"
+                } else {
+                    "absent"
+                },
+                if rtc { "placed" } else { "not placed" }
+            );
+            assert_ne!(flags & NO_VGA, 0, "VGA reported present");
+            assert_eq!(
+                read(&ram, machine + CENTURY_AT, 1)[0],
+                if rtc { cmos::CENTURY } else { 0 },
+                "FADT century register"
+            );
+        }
     }
 
     #[test]
