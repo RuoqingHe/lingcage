@@ -13,6 +13,7 @@ use thiserror::Error;
 use crate::hv::vcpu::VmExit;
 
 pub mod bus;
+pub mod cmos;
 pub mod i8042;
 pub mod serial;
 pub mod shutdown;

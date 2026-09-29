@@ -53,6 +53,8 @@
   `Payload::Firmware` names the firmware booted in place of a kernel, and `--firmware` takes it,
   refusing `--kernel`, `--initrd` and `--cmdline` beside it. `machine::Error` takes `NoFirmware` on
   aarch64 and riscv64.
+- \[[#28](https://github.com/lingcage/lingcage/pull/28)\] Add CMOS clock: `devices::cmos::Cmos`
+  answers the date and time of the host in UTC at an index port and a data port.
 
 ### Changed
 
