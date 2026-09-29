@@ -20,6 +20,7 @@ use std::io::Write;
 use crate::boot;
 use crate::devices::Shared;
 use crate::devices::bus::Bus;
+use crate::devices::cmos::{self, Cmos};
 use crate::devices::i8042::I8042;
 use crate::devices::serial::Serial;
 use crate::devices::shutdown::Shutdown;
@@ -55,6 +56,9 @@ const I8042_RESET: u8 = 0xfe;
 /// Port of the ACPI shutdown device, above the ports of fixed devices
 /// of a PC.
 const SHUTDOWN_AT: u16 = 0x600;
+
+/// Port base of the CMOS clock, its index port and its data port.
+const CMOS_AT: u16 = 0x70;
 
 /// IRQ of the first serial console, `ttyS0`.
 pub(in crate::machine) const COM1_IRQ: u8 = 4;
@@ -163,13 +167,21 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
 /// Place the fixed devices on `bus`, `uart` on COM1, the i8042 command
 /// port used by a kernel for its reset request, and the shutdown device
 /// taking its power-off request through the sleep registers of FADT.
-pub(in crate::machine) fn place_fixed<W>(bus: &mut Bus, uart: Shared<Serial<W>>) -> Result<()>
+/// The CMOS clock is placed as `config` switches it.
+pub(in crate::machine) fn place_fixed<W>(
+    bus: &mut Bus,
+    uart: Shared<Serial<W>>,
+    config: &Config,
+) -> Result<()>
 where
     W: Write + Send + 'static,
 {
     bus.place_port(COM1, COM1_SIZE, Box::new(uart))?;
     bus.place_port(I8042_COMMAND, 1, Box::new(I8042))?;
     bus.place_port(SHUTDOWN_AT, 1, Box::new(Shutdown))?;
+    if config.rtc.placed(&config.payload) {
+        bus.place_port(CMOS_AT, cmos::SIZE, Box::new(Cmos::default()))?;
+    }
     Ok(())
 }
 
@@ -191,6 +203,7 @@ pub(in crate::machine) fn enter<V: Vcpu>(
             genid: genid.at(),
             events: EVENTS_IRQ,
             sleep: SHUTDOWN_AT,
+            rtc: config.rtc.placed(&config.payload),
             reset_port: I8042_COMMAND,
             reset_value: I8042_RESET,
             console: acpi::Named {
@@ -474,10 +487,15 @@ mod tests {
         );
     }
 
-    /// Run `program` as a kernel in an image named after `test`, and return
-    /// the exit with the bytes the console got.
+    /// Run `program` as a kernel in an image named after `test`, with
+    /// `adjust` applied to the configuration, and return the exit with the
+    /// bytes the console got.
     #[cfg(all(feature = "kvm", target_os = "linux"))]
-    fn run_on_ports(test: &str, program: &[u8]) -> (VmExit, Vec<u8>) {
+    fn run_on_ports(
+        test: &str,
+        program: &[u8],
+        adjust: impl FnOnce(&mut Config),
+    ) -> (VmExit, Vec<u8>) {
         use std::io;
         use std::sync::{Arc, Mutex};
 
@@ -505,7 +523,7 @@ mod tests {
         std::fs::write(&image, bzimage(&payload)).expect("write the kernel image");
 
         let console = Tap(Arc::new(Mutex::new(Vec::new())));
-        let config = Config {
+        let mut config = Config {
             vcpus: 1,
             payload: Payload::Kernel {
                 image: image.clone(),
@@ -516,6 +534,7 @@ mod tests {
             memory: 16 << 20,
             ..Default::default()
         };
+        adjust(&mut config);
         let hv = KvmHv::new().expect("open /dev/kvm");
         let mut machine = Machine::new(&hv, &config, console.clone()).expect("assemble the guest");
         std::fs::remove_file(&image).expect("remove the kernel image");
@@ -541,7 +560,7 @@ mod tests {
             0xee, // out dx, al
             0x0f, 0x0b, // ud2
         ];
-        let (exit, console) = run_on_ports("power-off", &program);
+        let (exit, console) = run_on_ports("power-off", &program, |_| {});
         assert_eq!(exit, VmExit::Shutdown);
         assert_eq!(console, b"", "guest ran past the power-off");
     }
@@ -557,8 +576,33 @@ mod tests {
             0xee, // out dx, al
             0x0f, 0x0b, // ud2
         ];
-        let (exit, _) = run_on_ports("shutdown-reset", &program);
+        let (exit, _) = run_on_ports("shutdown-reset", &program, |_| {});
         assert_eq!(exit, VmExit::Reboot, "guest ran past the reset");
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_cmos_clock_placed_by_switch() {
+        // Guest reads status register D through the CMOS ports and sends it
+        // to the console. An unclaimed port reads all ones.
+        let program = [
+            0xb0, 0x0d, // mov al, 0x0d
+            0xe6, 0x70, // out 0x70, al
+            0xe4, 0x71, // in al, 0x71
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xee, // out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        // Status register D reports the time valid.
+        for (rtc, read) in [
+            (Switch::On, 0x80),
+            (Switch::Auto, 0xff),
+            (Switch::Off, 0xff),
+        ] {
+            let (exit, console) = run_on_ports("cmos", &program, |config| config.rtc = rtc);
+            assert_eq!(exit, VmExit::Shutdown);
+            assert_eq!(console, [read], "guest read status D with {rtc:?}");
+        }
     }
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]

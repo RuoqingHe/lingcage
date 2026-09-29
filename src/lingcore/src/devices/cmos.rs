@@ -29,7 +29,8 @@ const YEAR: u8 = 0x09;
 const STATUS_A: u8 = 0x0a;
 const STATUS_B: u8 = 0x0b;
 const STATUS_D: u8 = 0x0d;
-const CENTURY: u8 = 0x32;
+/// CMOS register holding the century in BCD.
+pub const CENTURY: u8 = 0x32;
 
 /// Status register A `UIP`, set while the time updates.
 const UPDATE_IN_PROGRESS: u8 = 1 << 7;

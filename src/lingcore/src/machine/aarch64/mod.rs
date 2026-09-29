@@ -147,7 +147,11 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
 }
 
 /// Place the fixed devices on `bus`, `uart` at `COM1_AT`.
-pub(in crate::machine) fn place_fixed<W>(bus: &mut Bus, uart: Shared<Serial<W>>) -> Result<()>
+pub(in crate::machine) fn place_fixed<W>(
+    bus: &mut Bus,
+    uart: Shared<Serial<W>>,
+    _config: &Config,
+) -> Result<()>
 where
     W: Write + Send + 'static,
 {

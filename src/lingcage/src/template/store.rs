@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
-use lingcore::machine::{Channel, Config, Machine, Payload, Ports};
+use lingcore::machine::{Channel, Config, Machine, Payload, Ports, Switch};
 use lingcore::seccomp::Refusal;
 
 use crate::error::{Error, Result};
@@ -240,6 +240,7 @@ impl TemplateStore {
                 initrd: plan.initrd.clone(),
                 cmdline: plan.cmdline.clone(),
             },
+            rtc: Switch::Auto,
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),

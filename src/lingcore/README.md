@@ -20,7 +20,8 @@ command line. API documentation is on [docs.rs](https://docs.rs/lingcore).
 - Guest memory, held as vm-memory regions (`mem`).
 - Direct kernel boot, a bzImage with ACPI tables on x86_64, an Image with device tree on aarch64 and
   riscv64 (`boot`, `acpi`, `fdt`).
-- Firmware boot on x86_64, an ELF entered by the PVH protocol (`boot`).
+- Firmware boot on x86_64, an ELF entered by the PVH protocol, with a CMOS clock (`boot`,
+  `devices`).
 - Minimal device model, serial port and virtio block, filesystem, console, network and vsock devices
   (`devices`, `virtio`, `netstack`).
 - Metadata service answering a document of the caller behind the network device (`mmds`).
@@ -106,6 +107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+A clone places optional devices from the `Config` given to `Machine::cloned`, so it takes the same
+`Config::rtc` and `payload` as the captured guest.
+
 `Config::disks` attaches files as virtio-blk devices, `/dev/vda` onwards in the guest.
 `Config::shares` serves directories of the host over virtio-fs, each under a tag the guest mounts
 by. `Config::ports` names ports of a virtio console, each with the socket of its host end.
@@ -143,7 +147,10 @@ $ lingcore --kernel bzImage --initrd initramfs.cpio.gz --vcpus 2 --memory 1G
 
 With `--firmware` the guest boots an ELF firmware by the PVH protocol in place of a kernel. It takes
 a firmware with a PVH entry note, such as EDK II's `CLOUDHV.fd`; raw flash images without a PVH
-entry are refused.
+entry are refused. A guest booted this way has the CMOS clock unless `--rtc=off` turns it off.
+
+Restoring a snapshot with `--restore` takes the same optional device flags as the captured guest, so
+a guest captured with the CMOS clock is restored with `--rtc=on` or `--firmware`.
 
 `lingcore --help` lists the flags and exit codes.
 
