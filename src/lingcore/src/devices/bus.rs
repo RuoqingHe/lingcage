@@ -163,11 +163,15 @@ impl Bus {
         for kind in kinds.iter().flatten() {
             *placed_counts.entry(kind.as_str()).or_default() += 1;
         }
-        if saved
-            .iter()
-            .any(|(kind, queue)| queue.len() > placed_counts.get(kind).copied().unwrap_or(0))
-        {
-            return Err(Error::State);
+        // Scan in snapshot order so the error names the same device every run.
+        for blob in blobs.iter().flatten() {
+            let kind = blob.kind.as_str();
+            let held = saved.get(kind).map_or(0, VecDeque::len);
+            if held > placed_counts.get(kind).copied().unwrap_or(0) {
+                return Err(Error::MissingDevice {
+                    kind: kind.to_string(),
+                });
+            }
         }
         for (kind, placed) in kinds.iter().zip(self.placed_mut()) {
             let Some(kind) = kind else {
@@ -362,7 +366,7 @@ mod tests {
         // `two` was on the bus at capture time but is gone now.
         assert!(matches!(
             bus.restore(&[blob("one", 11), blob("two", 22)]),
-            Err(Error::State)
+            Err(Error::MissingDevice { .. })
         ));
         // Refusal happened before any blob was applied.
         assert_eq!(one.with(|cell| cell.state), 0);
@@ -371,14 +375,14 @@ mod tests {
         // Two saved blobs of a kind while the bus has only one.
         assert!(matches!(
             bus.restore(&[blob("one", 11), blob("one", 22)]),
-            Err(Error::State)
+            Err(Error::MissingDevice { .. })
         ));
         assert_eq!(one.with(|cell| cell.state), 0);
 
-        // Also a kind the bus does not have.
+        // Kinds the bus does not have: the first in snapshot order is named.
         assert!(matches!(
-            bus.restore(&[blob("three", 33)]),
-            Err(Error::State)
+            bus.restore(&[blob("three", 33), blob("four", 44)]),
+            Err(Error::MissingDevice { kind }) if kind == "three"
         ));
     }
 
