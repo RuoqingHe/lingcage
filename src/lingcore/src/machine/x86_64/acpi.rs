@@ -117,6 +117,8 @@ pub struct Parts {
     pub sleep: u16,
     /// Set if the CMOS clock is on the bus.
     pub rtc: bool,
+    /// Port base of the PM timer, `None` if it is not on the bus.
+    pub timer: Option<u16>,
     /// Port the reset register writes to.
     pub reset_port: u16,
     /// Value carried by the reset register.
@@ -253,6 +255,17 @@ fn lay_machine(laying: &mut Laying, namespace: u64, parts: &Parts) -> Result<u64
     );
     table.sleep_control_reg = sleep;
     table.sleep_status_reg = sleep;
+    // PM timer counts 32 bits, which `TMR_VAL_EXT` reports.
+    if let Some(timer) = parts.timer {
+        table = table.flag(Flags::TmrValExt);
+        table.x_pm_tmr_blk = GAS::new(
+            AddressSpace::SystemIo,
+            u32::BITS as u8,
+            0,
+            AccessSize::DwordAccess,
+            u64::from(timer),
+        );
+    }
     let clock = if parts.rtc { 0 } else { NO_CMOS_RTC };
     table.iapc_boot_arch = (NO_VGA | clock).into();
     if parts.rtc {
@@ -364,6 +377,7 @@ mod tests {
             events: 9,
             sleep: 0x600,
             rtc: false,
+            timer: None,
             reset_port: 0x64,
             reset_value: 0xfe,
             console: Named {
@@ -557,6 +571,32 @@ mod tests {
                 if rtc { cmos::CENTURY } else { 0 },
                 "FADT century register"
             );
+        }
+    }
+
+    #[test]
+    fn test_fadt_names_pm_timer() {
+        // `X_PM_TMR_BLK`, a GAS at offset 208 of the FADT.
+        const X_PM_TMR_BLK: u64 = 208;
+        for timer in [None, Some(0x608)] {
+            let ram = ram();
+            lay(&ram, &Parts { timer, ..parts() }).expect("lay tables");
+            let machine = machine_table(&ram);
+            let flags = u32::from_le_bytes(read(&ram, machine + FLAGS, 4).try_into().unwrap());
+            let block = read(&ram, machine + X_PM_TMR_BLK, 12);
+            let at = u64::from_le_bytes(block[4..12].try_into().expect("eight bytes"));
+            match timer {
+                Some(port) => {
+                    assert_eq!(block[0], AddressSpace::SystemIo as u8, "not a port");
+                    assert_eq!(block[1], u32::BITS as u8, "not 32 bits wide");
+                    assert_eq!(at, u64::from(port));
+                    assert_ne!(flags & Flags::TmrValExt as u32, 0, "no TMR_VAL_EXT");
+                }
+                None => {
+                    assert_eq!(at, 0, "FADT names a PM timer which is not placed");
+                    assert_eq!(flags & Flags::TmrValExt as u32, 0, "TMR_VAL_EXT set");
+                }
+            }
         }
     }
 

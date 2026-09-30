@@ -139,6 +139,12 @@ mod imp {
             help: "CMOS clock at port 0x70, x86_64 only, auto places it for a firmware",
         },
         Flag {
+            name: "pm-timer",
+            value: "on|off|auto",
+            required: false,
+            help: "ACPI PM timer at port 0x608, x86_64 only, auto places it for a firmware",
+        },
+        Flag {
             name: "initrd",
             value: "I",
             required: false,
@@ -743,6 +749,7 @@ mod imp {
             ports,
             confine: Some(Refusal::Trap),
             rtc: parse_switch("rtc", parsed.value("rtc")).map_err(usage_err)?,
+            pm_timer: parse_switch("pm-timer", parsed.value("pm-timer")).map_err(usage_err)?,
             ..Default::default()
         };
         if let Some(memory) = parsed.value("memory") {
@@ -1464,8 +1471,9 @@ mod imp {
                 .collect();
             let config = config_of(&parse(&args).unwrap()).unwrap();
             assert_eq!(config.rtc, Switch::On);
+            assert_eq!(config.pm_timer, Switch::Auto);
 
-            let args: Vec<String> = ["--kernel", "bzImage", "--rtc=maybe"]
+            let args: Vec<String> = ["--kernel", "bzImage", "--pm-timer=maybe"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
