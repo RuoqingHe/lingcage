@@ -460,6 +460,8 @@ pub struct Config {
     /// CMOS clock, x86_64 only. A guest reads the date and time of the host
     /// from it.
     pub rtc: Switch,
+    /// ACPI PM timer, x86_64 only. A firmware times its delays with it.
+    pub pm_timer: Switch,
     /// Files backing the disks of the guest, in the order the guest sees
     /// them. At most `DISKS` of them.
     pub disks: Vec<Disk>,
@@ -487,6 +489,7 @@ impl Default for Config {
             vcpus: 1,
             payload: Payload::default(),
             rtc: Switch::Auto,
+            pm_timer: Switch::Auto,
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),
@@ -873,6 +876,10 @@ impl<H: Hypervisor> Machine<H> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         if config.rtc == Switch::On {
             return Err(Error::NoDevice("CMOS clock"));
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if config.pm_timer == Switch::On {
+            return Err(Error::NoDevice("PM timer"));
         }
         if config.disks.len() > DISKS {
             return Err(Error::TooManyDisks(config.disks.len()));
@@ -2114,6 +2121,32 @@ mod tests {
                 cmdline: String::new(),
             },
             rtc: Switch::On,
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Machine::new(&hv, &config, Vec::new()),
+            Err(Error::NoDevice(_))
+        ));
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    #[test]
+    fn test_reject_pm_timer() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            pm_timer: Switch::On,
             memory: 16 << 20,
             ..Default::default()
         };

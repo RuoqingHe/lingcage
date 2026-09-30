@@ -22,6 +22,7 @@ use crate::devices::Shared;
 use crate::devices::bus::Bus;
 use crate::devices::cmos::{self, Cmos};
 use crate::devices::i8042::I8042;
+use crate::devices::pmtimer::{self, PmTimer};
 use crate::devices::serial::Serial;
 use crate::devices::shutdown::Shutdown;
 use crate::devices::virtio::mmio;
@@ -59,6 +60,9 @@ const SHUTDOWN_AT: u16 = 0x600;
 
 /// Port base of the CMOS clock, its index port and its data port.
 const CMOS_AT: u16 = 0x70;
+
+/// Port base of the ACPI PM timer, behind the shutdown device.
+const PM_TIMER_AT: u16 = 0x608;
 
 /// IRQ of the first serial console, `ttyS0`.
 pub(in crate::machine) const COM1_IRQ: u8 = 4;
@@ -167,7 +171,7 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
 /// Place the fixed devices on `bus`, `uart` on COM1, the i8042 command
 /// port used by a kernel for its reset request, and the shutdown device
 /// taking its power-off request through the sleep registers of FADT.
-/// The CMOS clock is placed as `config` switches it.
+/// The CMOS clock and the PM timer are placed as `config` switches them.
 pub(in crate::machine) fn place_fixed<W>(
     bus: &mut Bus,
     uart: Shared<Serial<W>>,
@@ -181,6 +185,9 @@ where
     bus.place_port(SHUTDOWN_AT, 1, Box::new(Shutdown))?;
     if config.rtc.placed(&config.payload) {
         bus.place_port(CMOS_AT, cmos::SIZE, Box::new(Cmos::default()))?;
+    }
+    if config.pm_timer.placed(&config.payload) {
+        bus.place_port(PM_TIMER_AT, pmtimer::SIZE, Box::new(PmTimer::new()))?;
     }
     Ok(())
 }
@@ -204,6 +211,10 @@ pub(in crate::machine) fn enter<V: Vcpu>(
             events: EVENTS_IRQ,
             sleep: SHUTDOWN_AT,
             rtc: config.rtc.placed(&config.payload),
+            timer: config
+                .pm_timer
+                .placed(&config.payload)
+                .then_some(PM_TIMER_AT),
             reset_port: I8042_COMMAND,
             reset_value: I8042_RESET,
             console: acpi::Named {
@@ -602,6 +613,39 @@ mod tests {
             let (exit, console) = run_on_ports("cmos", &program, |config| config.rtc = rtc);
             assert_eq!(exit, VmExit::Shutdown);
             assert_eq!(console, [read], "guest read status D with {rtc:?}");
+        }
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_pm_timer_placed_by_switch() {
+        // Guest reads the PM timer and sends its four bytes to the console.
+        // An unclaimed port reads all ones.
+        let program = [
+            0xba, 0x08, 0x06, 0x00, 0x00, // mov edx, 0x608
+            0xed, // in eax, dx
+            0x89, 0xc1, // mov ecx, eax
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        for pm_timer in [Switch::On, Switch::Auto, Switch::Off] {
+            let (exit, console) =
+                run_on_ports("pm-timer", &program, |config| config.pm_timer = pm_timer);
+            assert_eq!(exit, VmExit::Shutdown);
+            assert_eq!(console.len(), 4, "guest sent other bytes with {pm_timer:?}");
+            // The counter reads all ones only at the tick before it wraps.
+            assert_eq!(
+                console == [0xff; 4],
+                pm_timer != Switch::On,
+                "guest read {console:x?} with {pm_timer:?}"
+            );
         }
     }
 

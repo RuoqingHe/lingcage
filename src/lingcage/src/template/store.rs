@@ -241,6 +241,7 @@ impl TemplateStore {
                 cmdline: plan.cmdline.clone(),
             },
             rtc: Switch::Auto,
+            pm_timer: Switch::Auto,
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),

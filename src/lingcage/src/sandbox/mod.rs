@@ -545,6 +545,7 @@ fn assemble(
             cmdline: String::new(),
         },
         rtc: Switch::Auto,
+        pm_timer: Switch::Auto,
         disks: Vec::new(),
         shares: Vec::new(),
         ports: Vec::new(),
