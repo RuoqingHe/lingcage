@@ -61,6 +61,8 @@
   riscv64.
 - \[[#28](https://github.com/lingcage/lingcage/pull/28)\] Add `devices::Error::MissingDevice`:
   restoring a snapshot holding state of a device absent from the bus names the device kind.
+- \[[#29](https://github.com/lingcage/lingcage/pull/29)\] Add ACPI PM timer:
+  `devices::pmtimer::PmTimer` is a 32-bit counter for firmware delays.
 
 ### Changed
 

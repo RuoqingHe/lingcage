@@ -15,6 +15,7 @@ use crate::hv::vcpu::VmExit;
 pub mod bus;
 pub mod cmos;
 pub mod i8042;
+pub mod pmtimer;
 pub mod serial;
 pub mod shutdown;
 #[cfg(feature = "virtio")]
