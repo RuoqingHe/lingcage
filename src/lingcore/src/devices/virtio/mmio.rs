@@ -14,7 +14,7 @@ use std::time::Duration;
 use log::{debug, warn};
 
 use crate::devices::virtio::Device;
-use crate::devices::virtio::queue::Queue;
+use crate::devices::virtio::transport::{Core, QueueRegister, SlotState};
 use crate::devices::{Blob, Device as BusDevice, Error as BusError, Result as BusResult};
 use crate::hv::irq::IrqSender;
 use crate::hv::vcpu::VmExit;
@@ -64,36 +64,11 @@ const INTERRUPT_CONFIG: u32 = 0x2;
 /// `INTERRUPT_STATUS` bit, a used ring was updated.
 const INTERRUPT_VRING: u32 = 0x1;
 
-/// `STATUS` bit `FEATURES_OK`, driver accepted the features.
-const STATUS_FEATURES_OK: u32 = 0x08;
-/// `STATUS` bit `DEVICE_NEEDS_RESET`, device hit an error which it can
-/// not recover from.
-const STATUS_NEEDS_RESET: u32 = 0x40;
-/// `STATUS` bit `FAILED`, driver gave up on the device.
-const STATUS_FAILED: u32 = 0x80;
-
-/// `VIRTIO_F_VERSION_1`, feature bit 32. Driver which does not accept it
-/// is a legacy driver, which is not supported by this transport.
-const VERSION_1: u64 = 1 << 32;
-
 /// `Blob::kind` of transport.
 const KIND: &str = "virtio-mmio";
 /// Layout version of `TransportState`. Blob of any other version is
 /// reported as `WrongVersion`.
 const STATE_VERSION: u32 = 1;
-
-/// Ring addresses, size and readiness of one queue, plus its cursors.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct SlotState {
-    size: u16,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    ready: bool,
-    next_avail: u16,
-    next_used: u16,
-}
 
 /// Registers and queues of a transport, encoded as `Blob::data` through
 /// serde_json. Rings stay in guest RAM, and the device behind the
@@ -112,126 +87,106 @@ struct TransportState {
     queues: Vec<SlotState>,
 }
 
-/// Ring addresses of one queue, written one register at a time.
-#[derive(Default)]
-struct Slot {
-    size: u16,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    /// Queue built when driver sets `QUEUE_READY`.
-    queue: Option<Queue>,
-}
-
 /// MMIO transport which places a virtio [`Device`] on the bus.
 pub struct Transport {
-    device: Box<dyn Device>,
-    ram: GuestRam,
+    core: Core,
     line: Box<dyn IrqSender>,
-    status: u32,
     device_features_sel: u32,
-    driver_features: u64,
     driver_features_sel: u32,
     queue_sel: u32,
     interrupt_status: u32,
-    /// Generation of configuration space, bumped once configuration changes.
-    /// Guest reads generation before and after reading configuration; a change
-    /// between the two means configuration changed under the read.
-    config_generation: u32,
-    /// `Device::configuration` kept by the capture, `None` unless restored.
-    /// `restored` compares it with the device.
-    configuration: Option<u64>,
-    queues: Vec<Slot>,
-    /// Notifications served, from the ioeventfd or a restore.
-    notified: u64,
-    /// Writes of the driver refused by the transport, a legacy handshake,
-    /// a queue it can not index, a notify of wrong width or a chain the
-    /// device rejected. Each one is logged at debug, since the driver can
-    /// repeat it as fast as it likes.
-    faults: u64,
 }
 
 impl Transport {
     /// Create a transport for `device` over `ram`, `line` is raised for used
     /// buffers.
     pub fn new(device: Box<dyn Device>, ram: GuestRam, line: Box<dyn IrqSender>) -> Self {
-        let queues = (0..device.queue_count()).map(|_| Slot::default()).collect();
         Transport {
-            device,
-            ram,
+            core: Core::new(device, ram, 0),
             line,
-            status: 0,
             device_features_sel: 0,
-            driver_features: 0,
             driver_features_sel: 0,
             queue_sel: 0,
             interrupt_status: 0,
-            config_generation: 0,
-            configuration: None,
-            queues,
-            notified: 0,
-            faults: 0,
         }
     }
 
     /// Returns device ID of the device behind transport.
     pub fn device_id(&self) -> u32 {
-        self.device.device_id()
+        self.core.device.device_id()
     }
 
     /// Returns counts of the transport, then those of the device.
     pub fn counts(&self) -> Vec<(&'static str, u64)> {
-        let mut counts = vec![("notified", self.notified), ("faults", self.faults)];
-        counts.extend(self.device.counts());
-        counts
-    }
-
-    /// Returns the slot selected by `QUEUE_SEL`, if the device has that queue.
-    fn selected(&mut self) -> Option<&mut Slot> {
-        self.queues.get_mut(self.queue_sel as usize)
-    }
-
-    /// Returns device features with `VIRTIO_F_VERSION_1` added.
-    fn offered(&self) -> u64 {
-        self.device.features() | VERSION_1
+        self.core.counts()
     }
 
     fn read_register(&mut self, offset: u64) -> u32 {
         match offset {
             MAGIC_VALUE => MAGIC,
             VERSION_AT => VERSION,
-            DEVICE_ID => self.device.device_id(),
+            DEVICE_ID => self.core.device.device_id(),
             VENDOR_ID => VENDOR,
             DEVICE_FEATURES => {
                 let half = if self.device_features_sel == 0 { 0 } else { 32 };
-                (self.offered() >> half) as u32
+                (self.core.offered() >> half) as u32
             }
-            QUEUE_NUM_MAX => u32::from(self.device.queue_size_max()),
-            QUEUE_READY => u32::from(self.selected().is_some_and(|s| s.queue.is_some())),
+            QUEUE_NUM_MAX => u32::from(self.core.device.queue_size_max()),
+            QUEUE_READY => u32::from(
+                self.core
+                    .queues
+                    .get(self.queue_sel as usize)
+                    .is_some_and(|slot| slot.queue.is_some()),
+            ),
             INTERRUPT_STATUS => self.interrupt_status,
-            STATUS => self.status,
+            STATUS => self.core.status,
             // Bumped by a restore changing configuration, so generation read
             // before and after a read of configuration differs.
-            CONFIG_GENERATION => self.config_generation,
+            CONFIG_GENERATION => self.core.config_generation,
             _ => 0,
         }
     }
 
     fn write_register(&mut self, offset: u64, value: u32) -> io::Result<()> {
-        match offset {
-            DEVICE_FEATURES_SEL => self.device_features_sel = value,
-            DRIVER_FEATURES_SEL => self.driver_features_sel = value,
-            DRIVER_FEATURES => {
-                let half = if self.driver_features_sel == 0 { 0 } else { 32 };
-                self.driver_features &= !(0xffff_ffffu64 << half);
-                self.driver_features |= u64::from(value) << half;
+        let register = match offset {
+            DEVICE_FEATURES_SEL => {
+                self.device_features_sel = value;
+                return Ok(());
             }
-            QUEUE_SEL => self.queue_sel = value,
-            STATUS => self.set_status(value),
-            INTERRUPT_ACK => self.interrupt_status &= !value,
+            DRIVER_FEATURES_SEL => {
+                self.driver_features_sel = value;
+                return Ok(());
+            }
+            DRIVER_FEATURES => {
+                self.core
+                    .set_driver_features(self.driver_features_sel != 0, value);
+                return Ok(());
+            }
+            QUEUE_SEL => {
+                self.queue_sel = value;
+                return Ok(());
+            }
+            STATUS => {
+                self.set_status(value);
+                return Ok(());
+            }
+            INTERRUPT_ACK => {
+                self.interrupt_status &= !value;
+                return Ok(());
+            }
             QUEUE_NOTIFY => return self.notify(value as u16),
-            _ => self.write_queue_register(offset, value),
-        }
+            QUEUE_NUM => QueueRegister::Size,
+            QUEUE_DESC_LOW => QueueRegister::DescLow,
+            QUEUE_DESC_HIGH => QueueRegister::DescHigh,
+            QUEUE_AVAIL_LOW => QueueRegister::AvailLow,
+            QUEUE_AVAIL_HIGH => QueueRegister::AvailHigh,
+            QUEUE_USED_LOW => QueueRegister::UsedLow,
+            QUEUE_USED_HIGH => QueueRegister::UsedHigh,
+            QUEUE_READY => QueueRegister::Enable,
+            _ => return Ok(()),
+        };
+        self.core
+            .write_queue(self.queue_sel as usize, register, value);
         Ok(())
     }
 
@@ -241,86 +196,23 @@ impl Transport {
             self.reset();
             return;
         }
-        // `FEATURES_OK` without `VIRTIO_F_VERSION_1` means legacy driver. Fail
-        // the handshake here, before it lays out legacy rings.
-        if value & STATUS_FEATURES_OK != 0 && self.driver_features & VERSION_1 == 0 {
-            debug!("FEATURES_OK without VIRTIO_F_VERSION_1, status set to FAILED");
-            self.faults += 1;
-            self.status = value | STATUS_FAILED;
-            return;
-        }
-        self.status = value;
+        self.core.set_status(value);
     }
 
     /// Clear registers and drop the queues.
     fn reset(&mut self) {
-        self.status = 0;
-        self.driver_features = 0;
+        self.core.reset(0);
         self.device_features_sel = 0;
         self.driver_features_sel = 0;
         self.queue_sel = 0;
         self.interrupt_status = 0;
-        for slot in &mut self.queues {
-            *slot = Slot::default();
-        }
-    }
-
-    fn write_queue_register(&mut self, offset: u64, value: u32) {
-        let max = self.device.queue_size_max();
-        let Some(slot) = self.selected() else {
-            return;
-        };
-        match offset {
-            QUEUE_NUM => slot.size = (value as u16).min(max),
-            QUEUE_DESC_LOW => slot.desc = high(slot.desc) | u64::from(value),
-            QUEUE_DESC_HIGH => slot.desc = low(slot.desc) | (u64::from(value) << 32),
-            QUEUE_AVAIL_LOW => slot.avail = high(slot.avail) | u64::from(value),
-            QUEUE_AVAIL_HIGH => slot.avail = low(slot.avail) | (u64::from(value) << 32),
-            QUEUE_USED_LOW => slot.used = high(slot.used) | u64::from(value),
-            QUEUE_USED_HIGH => slot.used = low(slot.used) | (u64::from(value) << 32),
-            QUEUE_READY => {
-                if value & 0x1 == 0 {
-                    slot.queue = None;
-                    return;
-                }
-                match Queue::new(slot.size, slot.desc, slot.avail, slot.used) {
-                    Ok(queue) => slot.queue = Some(queue),
-                    // Ring can not be indexed at that size, so it is not read
-                    // and `DEVICE_NEEDS_RESET` is set.
-                    Err(refused) => {
-                        debug!("failed to build queue, DEVICE_NEEDS_RESET set: {refused}");
-                        self.faults += 1;
-                        self.status |= STATUS_NEEDS_RESET;
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Handle a `QUEUE_NOTIFY` write for queue `index` and raise the line if
     /// the device reported a chain used. Signal on the ioeventfd reaches
     /// here from the device thread.
     pub fn notify(&mut self, index: u16) -> io::Result<()> {
-        let Some(slot) = self.queues.get_mut(usize::from(index)) else {
-            return Ok(());
-        };
-        let Some(queue) = slot.queue.as_mut() else {
-            return Ok(());
-        };
-        let (_, answered) = queue.cursors();
-        self.notified += 1;
-        // Malformed chain sets `DEVICE_NEEDS_RESET`, it does not end the
-        // run.
-        if let Err(refused) = self.device.notify(index, queue, &self.ram) {
-            debug!("queue {index} not served, DEVICE_NEEDS_RESET set: {refused}");
-            self.faults += 1;
-            self.status |= STATUS_NEEDS_RESET;
-            return Ok(());
-        }
-        // Used index did not move, no chain for the guest to read, so the line
-        // stays down. Device served on a timer meets empty rings.
-        if queue.cursors().1 == answered {
+        if !self.core.serve(index) {
             return Ok(());
         }
         self.interrupt_status |= INTERRUPT_VRING;
@@ -331,45 +223,29 @@ impl Transport {
 impl Transport {
     /// Returns host descriptors of the device, see `Device::outside`.
     pub fn outside(&self) -> Vec<(std::os::fd::RawFd, crate::hv::Interest)> {
-        self.device.outside()
+        self.core.device.outside()
     }
 
     /// Returns the longest time the device can wait, see `Device::wake_after`.
     /// `None` while no queue is built, since `notify` could not serve it.
     pub fn wake_after(&self) -> Option<Duration> {
-        if self.queues.iter().all(|slot| slot.queue.is_none()) {
+        if self.core.queues.iter().all(|slot| slot.queue.is_none()) {
             return None;
         }
-        self.device.wake_after()
+        self.core.device.wake_after()
     }
 
     fn state(&self) -> TransportState {
         TransportState {
-            status: self.status,
+            status: self.core.status,
             device_features_sel: self.device_features_sel,
-            driver_features: self.driver_features,
+            driver_features: self.core.driver_features,
             driver_features_sel: self.driver_features_sel,
             queue_sel: self.queue_sel,
             interrupt_status: self.interrupt_status,
-            config_generation: self.config_generation,
-            configuration: self.device.configuration(),
-            queues: self
-                .queues
-                .iter()
-                .map(|slot| {
-                    let (next_avail, next_used) =
-                        slot.queue.as_ref().map_or((0, 0), Queue::cursors);
-                    SlotState {
-                        size: slot.size,
-                        desc: slot.desc,
-                        avail: slot.avail,
-                        used: slot.used,
-                        ready: slot.queue.is_some(),
-                        next_avail,
-                        next_used,
-                    }
-                })
-                .collect(),
+            config_generation: self.core.config_generation,
+            configuration: self.core.device.configuration(),
+            queues: self.core.slots(),
         }
     }
 
@@ -377,34 +253,15 @@ impl Transport {
     /// as `WrongQueues`, which means the blob came from another type of
     /// device. Ring marked ready is rebuilt with its cursors.
     fn take_up(&mut self, state: TransportState) -> BusResult<()> {
-        if state.queues.len() != self.queues.len() {
-            return Err(BusError::WrongQueues {
-                found: state.queues.len(),
-                wanted: self.queues.len(),
-            });
-        }
-        self.status = state.status;
+        self.core.take_up_slots(state.queues)?;
+        self.core.status = state.status;
         self.device_features_sel = state.device_features_sel;
-        self.driver_features = state.driver_features;
+        self.core.driver_features = state.driver_features;
         self.driver_features_sel = state.driver_features_sel;
         self.queue_sel = state.queue_sel;
         self.interrupt_status = state.interrupt_status;
-        self.config_generation = state.config_generation;
-        self.configuration = state.configuration;
-        for (slot, taken) in self.queues.iter_mut().zip(state.queues) {
-            slot.size = taken.size;
-            slot.desc = taken.desc;
-            slot.avail = taken.avail;
-            slot.used = taken.used;
-            slot.queue = None;
-            if !taken.ready {
-                continue;
-            }
-            let mut queue = Queue::new(taken.size, taken.desc, taken.avail, taken.used)
-                .map_err(|_| BusError::State)?;
-            queue.set_cursors(taken.next_avail, taken.next_used);
-            slot.queue = Some(queue);
-        }
+        self.core.config_generation = state.config_generation;
+        self.core.configuration = state.configuration;
         Ok(())
     }
 }
@@ -412,21 +269,21 @@ impl Transport {
 impl BusDevice for Transport {
     fn read(&mut self, offset: u64, size: u8) -> u64 {
         match offset.checked_sub(CONFIG) {
-            Some(offset) => self.device.read_config(offset, size),
+            Some(offset) => self.core.device.read_config(offset, size),
             None => u64::from(self.read_register(offset)),
         }
     }
 
     fn write(&mut self, offset: u64, size: u8, value: u64) -> io::Result<Option<VmExit>> {
         match offset.checked_sub(CONFIG) {
-            Some(offset) => self.device.write_config(offset, size, value),
+            Some(offset) => self.core.device.write_config(offset, size, value),
             // QUEUE_NOTIFY store of another width misses the ioeventfd
             // bound for 4 bytes and lands here on the vCPU thread, whose
             // allowlist refuses what serving a queue needs. Only the
             // device thread serves the ioeventfd.
             None if offset == QUEUE_NOTIFY && size != 4 => {
                 debug!("{size}-byte QUEUE_NOTIFY store of {value:#x} ignored");
-                self.faults += 1;
+                self.core.faults += 1;
             }
             // Registers are 32 bits wide, wider write carries its low word.
             None => self.write_register(offset, value as u32)?,
@@ -463,34 +320,15 @@ impl BusDevice for Transport {
 
     fn restored(&mut self) {
         let mut raised = false;
-        // Configuration no longer reads as the capture kept it. Bump generation
-        // and raise `INT_CONFIG`: guest reads configuration again, and a read
-        // across the restore shows as changed.
-        if self.configuration.is_some() && self.configuration != self.device.configuration() {
-            self.config_generation = self.config_generation.wrapping_add(1);
+        // Configuration no longer reads as the capture kept it: raise
+        // `INT_CONFIG`.
+        if self.core.configuration_moved() {
             self.interrupt_status |= INTERRUPT_CONFIG;
             raised = true;
         }
-        for index in 0..self.queues.len() as u16 {
-            let Some(queue) = self.queues[usize::from(index)].queue.as_mut() else {
-                continue;
-            };
-            let (_, answered) = queue.cursors();
-            // Malformed chain sets `DEVICE_NEEDS_RESET` like `notify` does,
-            // it does not fail the restore.
-            self.notified += 1;
-            if let Err(refused) = self.device.restored(index, queue, &self.ram) {
-                self.faults += 1;
-                warn!(
-                    "queue {index} not served after a restore, DEVICE_NEEDS_RESET set: {refused}"
-                );
-                self.status |= STATUS_NEEDS_RESET;
-                continue;
-            }
-            if queue.cursors().1 != answered {
-                self.interrupt_status |= INTERRUPT_VRING;
-                raised = true;
-            }
+        if !self.core.restored().is_empty() {
+            self.interrupt_status |= INTERRUPT_VRING;
+            raised = true;
         }
         if !raised {
             return;
@@ -503,16 +341,6 @@ impl BusDevice for Transport {
     }
 }
 
-/// Upper 32 bits of `value`.
-fn high(value: u64) -> u64 {
-    value & 0xffff_ffff_0000_0000
-}
-
-/// Lower 32 bits of `value`.
-fn low(value: u64) -> u64 {
-    value & 0x0000_0000_ffff_ffff
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -523,6 +351,10 @@ mod tests {
     use log::{Level, LevelFilter, Log, Metadata, Record};
 
     use crate::devices::virtio::mmio::*;
+    use crate::devices::virtio::queue::Queue;
+    use crate::devices::virtio::transport::{
+        STATUS_FAILED, STATUS_FEATURES_OK, STATUS_NEEDS_RESET, VERSION_1,
+    };
     use crate::devices::virtio::{Error, Result};
 
     const RAM_SIZE: u64 = 0x10000;
@@ -693,7 +525,7 @@ mod tests {
         // serves the ioeventfd.
         let line = Counter(Arc::new(AtomicUsize::new(0)));
         let mut mmio = transport(&line);
-        let ram = mmio.ram.clone();
+        let ram = mmio.core.ram.clone();
 
         let mut descriptor = [0u8; 16];
         descriptor[0..8].copy_from_slice(&BUFFER.to_le_bytes());
@@ -729,7 +561,7 @@ mod tests {
     fn test_serve_kicked_queue() {
         let line = Counter(Arc::new(AtomicUsize::new(0)));
         let mut mmio = transport(&line);
-        let ram = mmio.ram.clone();
+        let ram = mmio.core.ram.clone();
 
         // One writable buffer, published in the available ring.
         let mut descriptor = [0u8; 16];
@@ -773,7 +605,7 @@ mod tests {
         // Ring cursors survive so a served chain is not served twice.
         let line = Counter(Arc::new(AtomicUsize::new(0)));
         let mut mmio = transport(&line);
-        let ram = mmio.ram.clone();
+        let ram = mmio.core.ram.clone();
 
         // Two buffers, published one at a time, one chain before capture
         // and one after.
@@ -1039,7 +871,7 @@ mod tests {
             ram,
             Box::new(line.clone()),
         );
-        mmio.configuration = kept;
+        mmio.core.configuration = kept;
         BusDevice::restored(&mut mmio);
         mmio
     }
@@ -1104,7 +936,7 @@ mod tests {
     fn test_restored_serves_pending_work() {
         let line = Counter(Arc::new(AtomicUsize::new(0)));
         let mut mmio = transport(&line);
-        let ram = mmio.ram.clone();
+        let ram = mmio.core.ram.clone();
 
         // One writable buffer, published in the available ring.
         let mut descriptor = [0u8; 16];
