@@ -21,6 +21,7 @@ pub mod fs;
 pub mod mmio;
 pub mod net;
 pub mod queue;
+mod transport;
 pub mod vsock;
 
 use crate::devices::virtio::queue::Queue;
