@@ -6,6 +6,8 @@
 //! a device is reached through the port pair at `0xcf8` or the ECAM window,
 //! and the guest places its BAR in the memory window of the bus.
 
+pub mod msix;
+
 use std::io;
 
 use crate::devices::bus::floating;
