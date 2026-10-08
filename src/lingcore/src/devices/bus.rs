@@ -33,7 +33,7 @@ pub struct Bus {
 
 /// All ones for `size` bytes, which is what a read of unclaimed address
 /// returns. x86 probe takes all ones as absent device.
-fn floating(size: u8) -> u64 {
+pub(crate) fn floating(size: u8) -> u64 {
     match size {
         0 => 0,
         1..=7 => (1u64 << (size * 8)) - 1,

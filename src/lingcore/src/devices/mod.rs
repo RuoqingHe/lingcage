@@ -15,6 +15,7 @@ use crate::hv::vcpu::VmExit;
 pub mod bus;
 pub mod cmos;
 pub mod i8042;
+pub mod pci;
 pub mod pmtimer;
 pub mod serial;
 pub mod shutdown;
@@ -68,6 +69,9 @@ pub enum Error {
         /// Queue count the device has.
         wanted: usize,
     },
+    /// PCI bus has a device at each device number.
+    #[error("no device number left on the PCI bus")]
+    BusFull,
 }
 
 /// Result alias for placing devices.
