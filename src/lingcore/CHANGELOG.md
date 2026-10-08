@@ -70,6 +70,9 @@
   the host bridge and a function per device number, its configuration space reached by the port pair
   at 0xcf8 or by ECAM, and its BAR placed in the memory window of the bus. `devices::Error` takes
   `BusFull`.
+- \[[#31](https://github.com/lingcage/lingcage/pull/31)\] Add MSI-X capability:
+  `devices::pci::msix::Msix` holds the table and the pending bits of a function, and returns the
+  messages due.
 
 ### Changed
 
