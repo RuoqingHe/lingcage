@@ -66,6 +66,10 @@
 - \[[#29](https://github.com/lingcage/lingcage/pull/29)\] Add ACPI PM timer to x86_64 guest:
   `Config::pm_timer` places a 32-bit counter at port 0x608, named by `X_PM_TMR_BLK` of FADT, and
   `--pm-timer` takes `on`, `off` or `auto`.
+- \[[#31](https://github.com/lingcage/lingcage/pull/31)\] Add PCI bus: `devices::pci::PciBus` holds
+  the host bridge and a function per device number, its configuration space reached by the port pair
+  at 0xcf8 or by ECAM, and its BAR placed in the memory window of the bus. `devices::Error` takes
+  `BusFull`.
 
 ### Changed
 
