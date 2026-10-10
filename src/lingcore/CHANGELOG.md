@@ -73,6 +73,9 @@
 - \[[#31](https://github.com/lingcage/lingcage/pull/31)\] Add MSI-X capability:
   `devices::pci::msix::Msix` holds the table and the pending bits of a function, and returns the
   messages due.
+- \[[#31](https://github.com/lingcage/lingcage/pull/31)\] Add virtio PCI transport:
+  `devices::virtio::pci::Transport` puts a virtio device behind the capabilities and register blocks
+  of a PCI function, with MSI-X interrupts, and captures its state.
 
 ### Changed
 

@@ -195,6 +195,27 @@ impl Core {
         }
     }
 
+    /// Read `register` of queue `index`, or `None` if the device has no
+    /// such queue.
+    pub(in crate::devices::virtio) fn read_queue(
+        &self,
+        index: usize,
+        register: QueueRegister,
+    ) -> Option<u32> {
+        let slot = self.queues.get(index)?;
+        let value = match register {
+            QueueRegister::Size => u32::from(slot.size),
+            QueueRegister::DescLow => slot.desc as u32,
+            QueueRegister::DescHigh => (slot.desc >> 32) as u32,
+            QueueRegister::AvailLow => slot.avail as u32,
+            QueueRegister::AvailHigh => (slot.avail >> 32) as u32,
+            QueueRegister::UsedLow => slot.used as u32,
+            QueueRegister::UsedHigh => (slot.used >> 32) as u32,
+            QueueRegister::Enable => u32::from(slot.queue.is_some()),
+        };
+        Some(value)
+    }
+
     /// Serve queue `index` once the driver notified it, and returns whether
     /// the device used a chain, so the guest is interrupted. A malformed
     /// chain sets `DEVICE_NEEDS_RESET`, it does not end the run.

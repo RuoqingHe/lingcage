@@ -20,6 +20,7 @@ pub mod entropy;
 pub mod fs;
 pub mod mmio;
 pub mod net;
+pub mod pci;
 pub mod queue;
 mod transport;
 pub mod vsock;
