@@ -15,6 +15,7 @@ use std::io::Write;
 use crate::boot;
 use crate::devices::Shared;
 use crate::devices::bus::Bus;
+use crate::devices::pci::PciBus;
 use crate::devices::serial::Serial;
 use crate::devices::virtio::mmio;
 use crate::hv::arch::{Aia, ConfigReg};
@@ -143,17 +144,18 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
     Ok(vcpus)
 }
 
-/// Place the fixed devices on `bus`, `uart` at `COM1_AT`.
+/// Place the fixed devices on `bus`, `uart` at `COM1_AT`. This machine
+/// has no PCI bus, so none is returned.
 pub(in crate::machine) fn place_fixed<W>(
     bus: &mut Bus,
     uart: Shared<Serial<W>>,
     _config: &Config,
-) -> Result<()>
+) -> Result<Option<Shared<PciBus>>>
 where
     W: Write + Send + 'static,
 {
     bus.place_mmio(COM1_AT, COM1_SIZE, Box::new(uart))?;
-    Ok(())
+    Ok(None)
 }
 
 /// Enter vCPU 0 of `vcpus` at `kernel` and write the device tree from

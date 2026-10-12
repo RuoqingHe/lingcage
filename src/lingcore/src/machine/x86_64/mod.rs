@@ -22,6 +22,7 @@ use crate::devices::Shared;
 use crate::devices::bus::Bus;
 use crate::devices::cmos::{self, Cmos};
 use crate::devices::i8042::I8042;
+use crate::devices::pci::{PciBus, PciConfigIo, PciConfigMmio};
 use crate::devices::pmtimer::{self, PmTimer};
 use crate::devices::serial::Serial;
 use crate::devices::shutdown::Shutdown;
@@ -63,6 +64,30 @@ const CMOS_AT: u16 = 0x70;
 
 /// Port base of the ACPI PM timer, behind the shutdown device.
 const PM_TIMER_AT: u16 = 0x608;
+
+/// Port base of the configuration ports of the PCI bus.
+const PCI_CONFIG_AT: u16 = 0xcf8;
+
+/// Ports taken by `CONFIG_ADDRESS` and `CONFIG_DATA`.
+const PCI_CONFIG_SIZE: u16 = 8;
+
+/// Guest address of the memory window of the PCI bus, the start of the
+/// hole below 4 GiB. The firmware places each BAR from here on.
+const PCI_WINDOW_AT: u64 = MMIO_HOLE;
+
+/// Size of the memory window of the PCI bus.
+const PCI_WINDOW_SIZE: u64 = 640 << 20;
+
+/// Guest address of the ECAM window of the PCI bus, after its memory
+/// window. `CLOUDHV.fd` expects the ECAM window at this address.
+const PCI_ECAM_AT: u64 = PCI_WINDOW_AT + PCI_WINDOW_SIZE;
+
+/// Size of the ECAM window, the configuration space of bus 0.
+const PCI_ECAM_SIZE: u64 = 1 << 20;
+
+/// Bytes from `PCI_ECAM_AT` reported as reserved to firmware, the room
+/// 256 buses would take.
+const PCI_ECAM_RESERVED: u64 = 256 << 20;
 
 /// IRQ of the first serial console, `ttyS0`.
 pub(in crate::machine) const COM1_IRQ: u8 = 4;
@@ -171,12 +196,13 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
 /// Place the fixed devices on `bus`, `uart` on COM1, the i8042 command
 /// port used by a kernel for its reset request, and the shutdown device
 /// taking its power-off request through the sleep registers of FADT.
-/// The CMOS clock and the PM timer are placed as `config` switches them.
+/// The CMOS clock, the PM timer and the PCI bus are placed as `config`
+/// switches them. Returns the PCI bus.
 pub(in crate::machine) fn place_fixed<W>(
     bus: &mut Bus,
     uart: Shared<Serial<W>>,
     config: &Config,
-) -> Result<()>
+) -> Result<Option<Shared<PciBus>>>
 where
     W: Write + Send + 'static,
 {
@@ -189,13 +215,23 @@ where
     if config.pm_timer.placed(&config.payload) {
         bus.place_port(PM_TIMER_AT, pmtimer::SIZE, Box::new(PmTimer::new()))?;
     }
-    Ok(())
+    if !config.pci.placed(&config.payload) {
+        return Ok(None);
+    }
+    let pci = Shared::new(PciBus::new(PCI_WINDOW_AT));
+    let ports = PciConfigIo::new(pci.clone());
+    bus.place_port(PCI_CONFIG_AT, PCI_CONFIG_SIZE, Box::new(ports))?;
+    let ecam = PciConfigMmio::new(pci.clone());
+    bus.place_mmio(PCI_ECAM_AT, PCI_ECAM_SIZE, Box::new(ecam))?;
+    bus.place_mmio(PCI_WINDOW_AT, PCI_WINDOW_SIZE, Box::new(pci.clone()))?;
+    Ok(Some(pci))
 }
 
 /// Write the ACPI tables and enter vCPU 0 of `vcpus` at `kernel` in
 /// long mode. The tables name devices on the bus with their lines, so
 /// command line carries no `virtio_mmio.device=` fragments. A firmware
 /// is entered in protected mode, with the start info naming the RSDP.
+/// With a PCI bus the tables name it in place of the virtio blocks.
 pub(in crate::machine) fn enter<V: Vcpu>(
     ram: &GuestRam,
     config: &Config,
@@ -203,6 +239,11 @@ pub(in crate::machine) fn enter<V: Vcpu>(
     kernel: &Loaded,
     genid: &VmGenId,
 ) -> Result<()> {
+    let pci = config.pci.placed(&config.payload);
+    let virtio = match pci {
+        true => 0,
+        false => virtio_count(config),
+    };
     acpi::lay(
         ram,
         &acpi::Parts {
@@ -222,20 +263,41 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 room: u64::from(COM1_SIZE),
                 line: Some(COM1_IRQ),
             },
-            virtio: (0..virtio_count(config))
+            virtio: (0..virtio)
                 .map(|slot| acpi::Named {
                     at: virtio_at(slot),
                     room: mmio::SIZE,
                     line: virtio_line(slot),
                 })
                 .collect(),
+            pci: pci.then_some(acpi::Pci {
+                ecam: acpi::Named {
+                    at: PCI_ECAM_AT,
+                    room: PCI_ECAM_SIZE,
+                    line: None,
+                },
+                window: acpi::Named {
+                    at: PCI_WINDOW_AT,
+                    room: PCI_WINDOW_SIZE,
+                    line: None,
+                },
+                ports: acpi::Named {
+                    at: u64::from(PCI_CONFIG_AT),
+                    room: u64::from(PCI_CONFIG_SIZE),
+                    line: None,
+                },
+            }),
         },
     )?;
     let first = &mut vcpus[usize::from(BOOT_VCPU)];
     match kernel {
         Loaded::Kernel(kernel) => boot::enter_long_mode(ram, first, kernel)?,
         Loaded::Firmware(entry) => {
-            boot::write_start_info(ram, acpi::POINTER_AT)?;
+            let reserved: &[(u64, u64)] = match pci {
+                true => &[(PCI_ECAM_AT, PCI_ECAM_RESERVED)],
+                false => &[],
+            };
+            boot::write_start_info(ram, acpi::POINTER_AT, reserved)?;
             boot::enter_protected_mode(ram, first, *entry)?;
         }
     }
@@ -651,6 +713,41 @@ mod tests {
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]
     #[test]
+    fn test_pci_bus_placed_by_switch() {
+        // Guest reads vendor and device ID of PCI device 1 through the
+        // configuration ports and sends the four bytes to the console. With
+        // no bus the ports read all ones.
+        let program = [
+            0xba, 0xf8, 0x0c, 0x00, 0x00, // mov edx, 0xcf8
+            0xb8, 0x00, 0x08, 0x00, 0x80, // mov eax, 0x80000800
+            0xef, // out dx, eax
+            0xba, 0xfc, 0x0c, 0x00, 0x00, // mov edx, 0xcfc
+            0xed, // in eax, dx
+            0x89, 0xc1, // mov ecx, eax
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        // Device 1 is the entropy source on the virtio PCI transport.
+        for (pci, read) in [
+            (Switch::On, [0xf4, 0x1a, 0x44, 0x10]),
+            (Switch::Auto, [0xff; 4]),
+            (Switch::Off, [0xff; 4]),
+        ] {
+            let (exit, console) = run_on_ports("pci", &program, |config| config.pci = pci);
+            assert_eq!(exit, VmExit::Shutdown);
+            assert_eq!(console, read, "guest read other IDs with {pci:?}");
+        }
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
     fn test_firmware_entered_by_pvh_protocol() {
         // Make sure a firmware runs 32-bit code with the start info at `ebx`.
         use std::io;
@@ -674,12 +771,30 @@ mod tests {
             }
         }
 
-        // 32-bit code. It sends the first byte of the start info at `ebx`,
-        // then writes a power-off to the shutdown device.
+        // 32-bit code. It sends the first byte of the start info at `ebx`
+        // and its count of memory map entries, then vendor and device ID of
+        // PCI device 1 read through the configuration ports, and writes a
+        // power-off to the shutdown device.
         let program = [
             0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
             0x8a, 0x03, // mov al, [ebx]
             0xee, // out dx, al
+            0x8a, 0x43, 0x30, // mov al, [ebx + 48]
+            0xee, // out dx, al
+            0xba, 0xf8, 0x0c, 0x00, 0x00, // mov edx, 0xcf8
+            0xb8, 0x00, 0x08, 0x00, 0x80, // mov eax, 0x80000800
+            0xef, // out dx, eax
+            0xba, 0xfc, 0x0c, 0x00, 0x00, // mov edx, 0xcfc
+            0xed, // in eax, dx
+            0x89, 0xc1, // mov ecx, eax
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
             0xba, 0x00, 0x06, 0x00, 0x00, // mov edx, 0x600
             0xb0, 0x34, // mov al, 0x34
             0xee, // out dx, al
@@ -707,11 +822,14 @@ mod tests {
 
         machine.start().expect("start");
         assert_eq!(machine.wait().expect("run"), VmExit::Shutdown);
-        // Magic of the start info opens with 0x78.
+        // Magic of the start info opens with 0x78. The map names RAM below
+        // the firmware, RAM above it and the ECAM room of the PCI bus present
+        // a firmware has by default. Device 1 on it is the entropy source,
+        // vendor 0x1af4 and device 0x1044.
         assert_eq!(
             console.0.lock().unwrap().as_slice(),
-            [0x78],
-            "firmware read another byte"
+            [0x78, 3, 0xf4, 0x1a, 0x44, 0x10],
+            "firmware read other bytes"
         );
     }
 

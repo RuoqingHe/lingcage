@@ -21,6 +21,7 @@ use log::{debug, error, info};
 use thiserror::Error;
 
 use crate::devices::bus::Bus;
+use crate::devices::pci::PciBus;
 use crate::devices::serial::Serial;
 #[cfg(target_os = "linux")]
 use crate::devices::virtio::balloon::Balloon;
@@ -30,7 +31,6 @@ use crate::devices::virtio::console::{Console, Reach};
 use crate::devices::virtio::entropy::Entropy;
 #[cfg(target_os = "linux")]
 use crate::devices::virtio::fs::Fs;
-use crate::devices::virtio::mmio::{self, Transport};
 #[cfg(target_os = "linux")]
 use crate::devices::virtio::net::carrier::Tap;
 use crate::devices::virtio::net::carrier::{Carrier, Framed};
@@ -41,9 +41,11 @@ use crate::devices::virtio::net::pcap::Captured;
 use crate::devices::virtio::net::stack::{Stack, StackConfig};
 use crate::devices::virtio::vsock::device::Vsock;
 use crate::devices::virtio::vsock::host::{Endpoint, Named, SocketFile, Sockets};
+use crate::devices::virtio::{mmio, pci};
 use crate::devices::{Blob, Receive, Shared};
 use crate::hv::Interest;
 use crate::hv::hypervisor::Hypervisor;
+use crate::hv::irq::MsiSender;
 use crate::hv::memory::{MemMapOption, VmMemory};
 use crate::hv::os::linux::ioeventfd::{IoeventFd, IoeventFdRegistry};
 use crate::hv::os::linux::waiting::Waiting;
@@ -462,6 +464,9 @@ pub struct Config {
     pub rtc: Switch,
     /// ACPI PM timer, x86_64 only. A firmware times its delays with it.
     pub pm_timer: Switch,
+    /// PCI bus, x86_64 only. The virtio devices of a guest with one are on
+    /// it, with the virtio PCI transport.
+    pub pci: Switch,
     /// Files backing the disks of the guest, in the order the guest sees
     /// them. At most `DISKS` of them.
     pub disks: Vec<Disk>,
@@ -490,6 +495,7 @@ impl Default for Config {
             payload: Payload::default(),
             rtc: Switch::Auto,
             pm_timer: Switch::Auto,
+            pci: Switch::Auto,
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),
@@ -518,13 +524,48 @@ fn virtio_at(slot: u8) -> u64 {
     VIRTIO_AT + u64::from(slot) * mmio::SIZE
 }
 
+/// Transport of a virtio device as placed, in an MMIO window or on the
+/// PCI bus.
+#[derive(Clone)]
+enum Transport {
+    Mmio(Shared<mmio::Transport>),
+    Pci(Shared<pci::Transport>),
+}
+
+impl Transport {
+    /// Returns host descriptors of the device, see `Device::outside`.
+    fn outside(&self) -> Vec<(RawFd, Interest)> {
+        match self {
+            Transport::Mmio(transport) => transport.with(|t| t.outside()),
+            Transport::Pci(transport) => transport.with(|t| t.outside()),
+        }
+    }
+
+    /// Returns the longest time the device can wait, see
+    /// `Device::wake_after`.
+    fn wake_after(&self) -> Option<Duration> {
+        match self {
+            Transport::Mmio(transport) => transport.with(|t| t.wake_after()),
+            Transport::Pci(transport) => transport.with(|t| t.wake_after()),
+        }
+    }
+
+    /// Returns device ID and counts of the device, for a log line.
+    fn counts(&self) -> (u32, Vec<(&'static str, u64)>) {
+        match self {
+            Transport::Mmio(transport) => transport.with(|t| (t.device_id(), t.counts())),
+            Transport::Pci(transport) => transport.with(|t| (t.device_id(), t.counts())),
+        }
+    }
+}
+
 /// Virtio device as placed. Transport is on the bus and an ioeventfd
-/// per queue is bound on its notify register. Device thread waits on
-/// the ioeventfds with the transport unlocked.
+/// per queue is signalled by a write to its notify register. The device
+/// thread waits on the ioeventfds with the transport unlocked.
 struct Wired {
-    transport: Shared<Transport>,
-    /// One ioeventfd per queue, matched by the queue index written to
-    /// `QUEUE_NOTIFY`.
+    transport: Transport,
+    /// One ioeventfd per queue. In an MMIO window it is matched by the
+    /// queue index written to `QUEUE_NOTIFY`.
     ioeventfds: Vec<Arc<dyn IoeventFd>>,
 }
 
@@ -546,7 +587,7 @@ where
     let line = virtio_line(slot).ok_or(Error::TooManyDevices(usize::from(slot) + 1))?;
     let line = vm.create_irq_sender(line)?;
     let queues = device.queue_count();
-    let transport = Shared::new(Transport::new(device, ram.clone(), Box::new(line)));
+    let transport = Shared::new(mmio::Transport::new(device, ram.clone(), Box::new(line)));
     bus.place_mmio(virtio_at(slot), mmio::SIZE, Box::new(transport.clone()))?;
 
     // One ioeventfd per queue. Kick without ioeventfd exits as MMIO and
@@ -563,7 +604,33 @@ where
         ioeventfds.push(Arc::new(ioeventfd));
     }
     Ok(Wired {
-        transport,
+        transport: Transport::Mmio(transport),
+        ioeventfds,
+    })
+}
+
+/// Add `device` to `bus` as the next PCI device, with one ioeventfd per
+/// queue. None is bound to a notify register, since the guest moves the
+/// BAR; a write there exits, and the transport signals the ioeventfd.
+fn place_virtio_pci<R>(
+    bus: &Shared<PciBus>,
+    registry: &R,
+    ram: &GuestRam,
+    device: Box<dyn crate::devices::virtio::Device>,
+) -> Result<Wired>
+where
+    R: IoeventFdRegistry,
+    R::IoeventFd: 'static,
+{
+    let queues = device.queue_count();
+    let mut ioeventfds: Vec<Arc<dyn IoeventFd>> = Vec::with_capacity(usize::from(queues));
+    for _ in 0..queues {
+        ioeventfds.push(Arc::new(registry.create()?));
+    }
+    let transport = Shared::new(pci::Transport::new(device, ram.clone(), ioeventfds.clone()));
+    bus.with(|bus| bus.add_device(Box::new(transport.clone())))?;
+    Ok(Wired {
+        transport: Transport::Pci(transport),
         ioeventfds,
     })
 }
@@ -881,6 +948,10 @@ impl<H: Hypervisor> Machine<H> {
         if config.pm_timer == Switch::On {
             return Err(Error::NoDevice("PM timer"));
         }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if config.pci == Switch::On {
+            return Err(Error::NoDevice("PCI bus"));
+        }
         if config.disks.len() > DISKS {
             return Err(Error::TooManyDisks(config.disks.len()));
         }
@@ -944,7 +1015,7 @@ impl<H: Hypervisor> Machine<H> {
         let mut bus = Bus::new();
         let line = vm.create_irq_sender(COM1_IRQ)?;
         let uart = Shared::new(Serial::new(console).on_line(Box::new(line)));
-        place_fixed(&mut bus, uart.clone(), config)?;
+        let pci = place_fixed(&mut bus, uart.clone(), config)?;
 
         // The identifier goes into RAM before the description, which names
         // its address. A cloned guest gets a fresh one from `restore`.
@@ -1042,11 +1113,15 @@ impl<H: Hypervisor> Machine<H> {
         if config.balloon {
             devices.push(Box::new(Balloon::new()));
         }
+        // A machine with a PCI bus has its virtio devices on it, in the
+        // same order.
         let mut wired = Vec::with_capacity(devices.len());
         for (slot, device) in devices.into_iter().enumerate() {
-            wired.push(place_virtio(
-                &mut bus, &vm, &registry, &ram, slot as u8, device,
-            )?);
+            let placed = match &pci {
+                Some(pci) => place_virtio_pci(pci, &registry, &ram, device)?,
+                None => place_virtio(&mut bus, &vm, &registry, &ram, slot as u8, device)?,
+            };
+            wired.push(placed);
         }
         info!(
             "{} virtio devices placed, {:.1} ms",
@@ -1407,7 +1482,7 @@ impl<H: Hypervisor> Machine<H> {
         // captured with a chain half served. On error the thread logs and
         // returns `DeviceThread`, and the drop sets the stop order, so
         // `wait` returns it.
-        let rings: Vec<(Shared<Transport>, Arc<dyn IoeventFd>, u16)> = self
+        let rings: Vec<(Transport, Arc<dyn IoeventFd>, u16)> = self
             .wired
             .iter()
             .flat_map(|wired| {
@@ -1423,7 +1498,7 @@ impl<H: Hypervisor> Machine<H> {
             .collect();
         // Each transport once, with the rings it owns, for its host
         // descriptors and deadlines. `rings` lists a device once per queue.
-        let mut outsides: Vec<(Shared<Transport>, std::ops::Range<usize>)> =
+        let mut outsides: Vec<(Transport, std::ops::Range<usize>)> =
             Vec::with_capacity(self.wired.len());
         let mut first = 0;
         for wired in &self.wired {
@@ -1431,6 +1506,16 @@ impl<H: Hypervisor> Machine<H> {
             outsides.push((wired.transport.clone(), first..end));
             first = end;
         }
+        // The device thread sends the MSI-X messages of PCI transports. A
+        // machine with none creates no sender, as a hypervisor may have none.
+        let on_pci = self
+            .wired
+            .iter()
+            .any(|wired| matches!(wired.transport, Transport::Pci(_)));
+        let msi = match on_pci {
+            true => Some(self.vm.create_msi_sender()?),
+            false => None,
+        };
         let orders = Arc::clone(&self.orders);
         let filter = working.clone();
         let builder = std::thread::Builder::new().name("device".to_string());
@@ -1454,7 +1539,7 @@ impl<H: Hypervisor> Machine<H> {
                     waiting.add(ioeventfd.as_raw_fd(), token as u64, Interest::Read);
                 }
                 for (index, (transport, _)) in outsides.iter().enumerate() {
-                    for (fd, interest) in transport.with(|t| t.outside()) {
+                    for (fd, interest) in transport.outside() {
                         waiting.add(fd, OUTSIDE + index as u64, interest);
                     }
                 }
@@ -1464,7 +1549,7 @@ impl<H: Hypervisor> Machine<H> {
                 let mut after = Duration::MAX;
                 let mut armed: Vec<usize> = Vec::new();
                 for (index, (transport, _)) in outsides.iter().enumerate() {
-                    let Some(deadline) = transport.with(|t| t.wake_after()) else {
+                    let Some(deadline) = transport.wake_after() else {
                         continue;
                     };
                     if deadline < after {
@@ -1517,7 +1602,23 @@ impl<H: Hypervisor> Machine<H> {
                 }
                 let worked = serving.iter().try_for_each(|ring| {
                     let (transport, _, queue) = &rings[*ring];
-                    transport.with(|t| t.notify(*queue))
+                    match (transport, &msi) {
+                        (Transport::Mmio(transport), _) => transport.with(|t| t.notify(*queue)),
+                        // A PCI transport raises no line. Messages of its
+                        // vectors are sent from here, with it unlocked.
+                        (Transport::Pci(transport), Some(msi)) => {
+                            let due = transport.with(|t| {
+                                t.notify(*queue);
+                                t.due()
+                            });
+                            due.iter()
+                                .try_for_each(|(addr, data)| msi.send(*addr, *data))
+                                .map_err(std::io::Error::other)
+                        }
+                        (Transport::Pci(_), None) => Err(std::io::Error::other(
+                            "PCI transport is served with no MSI sender",
+                        )),
+                    }
                 });
                 if let Err(unanswered) = worked {
                     error!("device thread exits, notify failed: {unanswered}");
@@ -1678,7 +1779,7 @@ impl<H: Hypervisor> Machine<H> {
         // free and each count is final.
         if log::log_enabled!(log::Level::Debug) {
             for (slot, wired) in self.wired.iter().enumerate() {
-                let (id, counts) = wired.transport.with(|t| (t.device_id(), t.counts()));
+                let (id, counts) = wired.transport.counts();
                 let listed: Vec<String> = counts
                     .iter()
                     .map(|(name, count)| format!("{name} {count}"))
@@ -2051,13 +2152,13 @@ mod tests {
         let mut machine = Machine::new(&hv, &config, Vec::new()).expect("assemble the guest");
         std::fs::remove_file(&image).expect("remove the kernel image");
         let seen = Arc::new(AtomicBool::new(false));
-        let transport = Shared::new(Transport::new(
+        let transport = Shared::new(crate::devices::virtio::mmio::Transport::new(
             Box::new(Probe(Arc::clone(&seen))),
             machine.ram.clone(),
             Box::new(NoLine),
         ));
         machine.wired.push(Wired {
-            transport,
+            transport: Transport::Mmio(transport),
             ioeventfds: Vec::new(),
         });
         machine.start().expect("start the guest");
@@ -2147,6 +2248,32 @@ mod tests {
                 cmdline: String::new(),
             },
             pm_timer: Switch::On,
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Machine::new(&hv, &config, Vec::new()),
+            Err(Error::NoDevice(_))
+        ));
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    #[test]
+    fn test_reject_pci_bus() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            pci: Switch::On,
             memory: 16 << 20,
             ..Default::default()
         };

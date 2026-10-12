@@ -145,6 +145,12 @@ mod imp {
             help: "ACPI PM timer at port 0x608, x86_64 only, auto places it for a firmware",
         },
         Flag {
+            name: "pci",
+            value: "on|off|auto",
+            required: false,
+            help: "PCI bus the virtio devices go on, x86_64 only, auto places it for a firmware",
+        },
+        Flag {
             name: "initrd",
             value: "I",
             required: false,
@@ -750,6 +756,7 @@ mod imp {
             confine: Some(Refusal::Trap),
             rtc: parse_switch("rtc", parsed.value("rtc")).map_err(usage_err)?,
             pm_timer: parse_switch("pm-timer", parsed.value("pm-timer")).map_err(usage_err)?,
+            pci: parse_switch("pci", parsed.value("pci")).map_err(usage_err)?,
             ..Default::default()
         };
         if let Some(memory) = parsed.value("memory") {
@@ -1465,13 +1472,14 @@ mod imp {
 
         #[test]
         fn test_switches_of_fixed_devices() {
-            let args: Vec<String> = ["--kernel", "bzImage", "--rtc=on"]
+            let args: Vec<String> = ["--kernel", "bzImage", "--rtc=on", "--pci", "off"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
             let config = config_of(&parse(&args).unwrap()).unwrap();
             assert_eq!(config.rtc, Switch::On);
             assert_eq!(config.pm_timer, Switch::Auto);
+            assert_eq!(config.pci, Switch::Off);
 
             let args: Vec<String> = ["--kernel", "bzImage", "--pm-timer=maybe"]
                 .iter()

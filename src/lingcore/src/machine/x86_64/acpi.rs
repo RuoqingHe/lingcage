@@ -2,15 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! ACPI tables of a kernel booted without firmware. The RSDP, an XSDT
-//! listing the FADT and MADT, and a DSDT naming the VM generation ID,
-//! the GED, the console and virtio register blocks with their lines.
+//! ACPI tables of an x86_64 guest. The RSDP, an XSDT listing the FADT,
+//! the MADT and the MCFG of a PCI bus, and a DSDT naming the VM
+//! generation ID, the GED, the console, the PCI bus and virtio register
+//! blocks with their lines.
 
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::gas::{AccessSize, AddressSpace, GAS};
 use acpi_tables::madt::{
     EnabledStatus, IoApic, LocalInterruptController, MADT, ProcessorLocalApic,
 };
+use acpi_tables::mcfg::MCFG;
 use acpi_tables::rsdp::Rsdp;
 use acpi_tables::sdt::Sdt;
 use acpi_tables::xsdt::XSDT;
@@ -79,6 +81,16 @@ const VIRTIO_HARDWARE: aml::AmlStr = "LNRO0005";
 /// `_HID` of a 16550 compatible serial port, the id listed by `8250_pnp`.
 const CONSOLE_HARDWARE: &str = "PNP0501";
 
+/// `_HID` of a PCI Express host bridge, and `_CID` of a PCI one.
+const PCI_HARDWARE: &str = "PNP0A08";
+const PCI_COMPATIBLE: &str = "PNP0A03";
+
+/// `_HID` of motherboard resources, ranges no driver may hand out.
+const BOARD_HARDWARE: &str = "PNP0C02";
+
+/// Bytes of the ECAM window taken by one bus.
+const ECAM_PER_BUS: u64 = 1 << 20;
+
 /// Path of the sleep state package, read by `acpi_get_sleep_type_data`.
 const SOFT_OFF_PATH: &str = "\\_S5_";
 
@@ -104,6 +116,16 @@ pub struct Named {
     pub line: Option<u8>,
 }
 
+/// PCI bus of a guest.
+pub struct Pci {
+    /// ECAM window of the bus.
+    pub ecam: Named,
+    /// Memory window of the bus holding each BAR placed by a guest.
+    pub window: Named,
+    /// Configuration ports of the bus.
+    pub ports: Named,
+}
+
 /// Processors listed by the MADT and devices named by the DSDT.
 pub struct Parts {
     /// Number of vCPUs, one `Processor Local APIC` structure for each.
@@ -127,6 +149,8 @@ pub struct Parts {
     pub console: Named,
     /// Virtio register blocks, `\_SB_.V000` onward in slot order.
     pub virtio: Vec<Named>,
+    /// PCI bus, `\_SB_.PCI0` and the MCFG table. `None` names no bus.
+    pub pci: Option<Pci>,
 }
 
 /// Write cursor over the table area, from `TABLES_AT` up to `GENID_AT`.
@@ -151,8 +175,9 @@ impl Laying<'_> {
 }
 
 /// Write the tables for `parts` into `ram`, the DSDT, the FADT naming
-/// it, the MADT, the XSDT listing both, and the RSDP at `POINTER_AT`.
-/// Each table is written before the one carrying its address.
+/// it, the MADT, the MCFG if a PCI bus is named, the XSDT listing them,
+/// and the RSDP at `POINTER_AT`. Each table is written before the one
+/// carrying its address.
 pub fn lay(ram: &GuestRam, parts: &Parts) -> Result<()> {
     let mut laying = Laying {
         ram,
@@ -165,6 +190,9 @@ pub fn lay(ram: &GuestRam, parts: &Parts) -> Result<()> {
     let mut list = XSDT::new(OEM_ID, *b"LINGXSDT", OEM_REVISION);
     list.add_entry(machine);
     list.add_entry(processors);
+    if let Some(pci) = &parts.pci {
+        list.add_entry(lay_ecam(&mut laying, &pci.ecam)?);
+    }
     let mut bytes = Vec::new();
     list.to_aml_bytes(&mut bytes);
     let list_at = laying.lay(&bytes)?;
@@ -225,6 +253,9 @@ fn lay_namespace(laying: &mut Laying, parts: &Parts) -> Result<u64> {
     identifier.to_aml_bytes(&mut namespace);
     events.to_aml_bytes(&mut namespace);
     name_console(&mut namespace, &parts.console);
+    if let Some(pci) = &parts.pci {
+        name_pci(&mut namespace, pci);
+    }
     for (slot, block) in parts.virtio.iter().enumerate() {
         name_virtio(&mut namespace, slot, block);
     }
@@ -303,6 +334,59 @@ fn lay_processors(laying: &mut Laying, vcpus: u16) -> Result<u64> {
     let mut bytes = Vec::new();
     table.to_aml_bytes(&mut bytes);
     laying.lay(&bytes)
+}
+
+/// Write the MCFG table, one entry naming `ecam` as the window of the
+/// buses it has room for, segment 0 from bus 0 on.
+fn lay_ecam(laying: &mut Laying, ecam: &Named) -> Result<u64> {
+    let mut table = MCFG::new(OEM_ID, *b"LINGMCFG", OEM_REVISION);
+    let last = (ecam.room / ECAM_PER_BUS - 1) as u8;
+    table.add_ecam(ecam.at, 0, 0, last);
+    let mut bytes = Vec::new();
+    table.to_aml_bytes(&mut bytes);
+    laying.lay(&bytes)
+}
+
+/// Name the PCI bus `\_SB_.PCI0`, `PNP0A08`, with its bus numbers, its
+/// configuration ports and its memory window in `_CRS`. The ECAM window
+/// is kept away from the drivers by `\_SB_.MBRD`, `PNP0C02`.
+fn name_pci(namespace: &mut Vec<u8>, pci: &Pci) {
+    let hardware = aml::Name::new(aml::Path::new("_HID"), &aml::EISAName::new(PCI_HARDWARE));
+    let compatible = aml::Name::new(aml::Path::new("_CID"), &aml::EISAName::new(PCI_COMPATIBLE));
+    let segment = aml::Name::new(aml::Path::new("_SEG"), &0u8);
+    let unique = aml::Name::new(aml::Path::new("_UID"), &0u8);
+    let last = (pci.ecam.room / ECAM_PER_BUS - 1) as u16;
+    let buses = aml::AddressSpace::new_bus_number(0u16, last);
+    let ports = ports(&pci.ports);
+    let window = aml::AddressSpace::new_memory(
+        aml::AddressSpaceCacheable::NotCacheable,
+        true,
+        pci.window.at as u32,
+        (pci.window.at + pci.window.room - 1) as u32,
+        None,
+    );
+    let resources = aml::Name::new(
+        aml::Path::new("_CRS"),
+        &aml::ResourceTemplate::new(vec![&buses, &ports, &window]),
+    );
+    aml::Device::new(
+        aml::Path::new("\\_SB_.PCI0"),
+        vec![&hardware, &compatible, &segment, &unique, &resources],
+    )
+    .to_aml_bytes(namespace);
+
+    let hardware = aml::Name::new(aml::Path::new("_HID"), &aml::EISAName::new(BOARD_HARDWARE));
+    let unique = aml::Name::new(aml::Path::new("_UID"), &0u8);
+    let ecam = aml::Memory32Fixed::new(true, pci.ecam.at as u32, pci.ecam.room as u32);
+    let resources = aml::Name::new(
+        aml::Path::new("_CRS"),
+        &aml::ResourceTemplate::new(vec![&ecam]),
+    );
+    aml::Device::new(
+        aml::Path::new("\\_SB_.MBRD"),
+        vec![&hardware, &unique, &resources],
+    )
+    .to_aml_bytes(namespace);
 }
 
 /// Name the console `\_SB_.COM1`, `PNP0501`, with its ports and line in
@@ -397,6 +481,33 @@ mod tests {
                     line: Some(6),
                 },
             ],
+            pci: None,
+        }
+    }
+
+    /// The parts with a PCI bus and no virtio register block, the shape of
+    /// a guest whose virtio devices are on the bus.
+    fn pci_parts() -> Parts {
+        Parts {
+            virtio: Vec::new(),
+            pci: Some(Pci {
+                ecam: Named {
+                    at: 0xe800_0000,
+                    room: 1 << 20,
+                    line: None,
+                },
+                window: Named {
+                    at: 0xc000_0000,
+                    room: 640 << 20,
+                    line: None,
+                },
+                ports: Named {
+                    at: 0xcf8,
+                    room: 8,
+                    line: None,
+                },
+            }),
+            ..parts()
         }
     }
 
@@ -598,6 +709,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_mcfg_names_ecam_of_bus_zero() {
+        let ram = ram();
+        lay(&ram, &pci_parts()).expect("lay tables");
+
+        // The MCFG is the third entry of the XSDT, behind FADT and MADT.
+        let pointer = read(&ram, POINTER_AT, 36);
+        let list = u64::from_le_bytes(pointer[24..32].try_into().expect("eight bytes"));
+        let length = u32::from_le_bytes(read(&ram, list + 4, 4).try_into().expect("length"));
+        assert_eq!(length, 36 + 3 * 8, "XSDT does not list three tables");
+        let table = u64::from_le_bytes(read(&ram, list + 36 + 16, 8).try_into().expect("entry"));
+        assert_eq!(&read(&ram, table, 4), b"MCFG", "no MCFG at XSDT entry");
+
+        // One entry behind the header and eight reserved bytes: base,
+        // segment, first bus and last bus.
+        let entry = read(&ram, table + 44, 12);
+        assert_eq!(
+            u64::from_le_bytes(entry[0..8].try_into().expect("eight bytes")),
+            0xe800_0000
+        );
+        assert_eq!(entry[8..12], [0, 0, 0, 0], "not bus 0 of segment 0 alone");
+        let mut sum = 0u8;
+        for byte in read(&ram, table, 60) {
+            sum = sum.wrapping_add(byte);
+        }
+        assert_eq!(sum, 0, "checksum of the MCFG is off");
+    }
+
+    #[test]
+    fn test_dsdt_names_pci_bus() {
+        let ram = ram();
+        lay(&ram, &pci_parts()).expect("lay tables");
+        let machine = machine_table(&ram);
+        let namespace =
+            u64::from_le_bytes(read(&ram, machine + 140, 8).try_into().expect("address"));
+        let length = u32::from_le_bytes(read(&ram, namespace + 4, 4).try_into().expect("length"));
+        let written = read(&ram, namespace, length as usize);
+        let names = |wanted: &[u8]| written.windows(wanted.len()).any(|run| run == wanted);
+
+        assert!(names(b"PCI0"), "no PCI bus in the DSDT");
+        assert!(names(b"MBRD"), "ECAM window is not kept away from drivers");
+        assert!(names(b"COM1"), "no COM1 device in the DSDT");
+        assert!(
+            !names(VIRTIO_HARDWARE.as_bytes()),
+            "a virtio register block is named beside the PCI bus"
+        );
+        // Base of the memory window and of the ECAM window, little endian.
+        assert!(names(&0xc000_0000u32.to_le_bytes()), "no memory window");
+        assert!(names(&0xe800_0000u32.to_le_bytes()), "no ECAM window");
     }
 
     #[test]
