@@ -28,6 +28,8 @@ const START_MAGIC: u32 = 0x336e_c578;
 /// The first `version` of `hvm_start_info` with a memory map.
 const START_VERSION: u32 = 1;
 
+const E820_RESERVED: u32 = 2;
+
 /// Load the firmware in `image` into `ram` at the addresses its program
 /// headers name. Returns the 32-bit entry its `XEN_ELFNOTE_PHYS32_ENTRY`
 /// note names.
@@ -49,14 +51,23 @@ where
 }
 
 /// Write `hvm_start_info` and the memory map. The map names `ram` as
-/// usable, as an e820 map does, and the firmware finds the RSDP at `rsdp`.
-pub fn write_start_info(ram: &GuestRam, rsdp: u64) -> Result<()> {
+/// usable, as an e820 map does, and each `(addr, size)` of `reserved` as
+/// reserved. The firmware finds the RSDP at `rsdp`.
+pub fn write_start_info(ram: &GuestRam, rsdp: u64, reserved: &[(u64, u64)]) -> Result<()> {
     let mut map = Vec::new();
     for (addr, size) in ram_ranges(ram) {
         map.push(hvm_memmap_table_entry {
             addr,
             size,
             type_: E820_RAM,
+            ..Default::default()
+        });
+    }
+    for &(addr, size) in reserved {
+        map.push(hvm_memmap_table_entry {
+            addr,
+            size,
+            type_: E820_RESERVED,
             ..Default::default()
         });
     }
@@ -189,7 +200,7 @@ pub(crate) mod tests {
     #[test]
     fn test_start_info_names_map_and_rsdp() {
         let ram = GuestRam::new(&[(0, 4 << 20)]).expect("host pages");
-        write_start_info(&ram, 0xe_0000).expect("start info");
+        write_start_info(&ram, 0xe_0000, &[(0xe800_0000, 256 << 20)]).expect("start info");
 
         let mut info = hvm_start_info::default();
         ram.read(START_INFO, info.as_mut_slice())
@@ -198,10 +209,11 @@ pub(crate) mod tests {
         assert_eq!(info.version, 1);
         assert_eq!(info.rsdp_paddr, 0xe_0000);
         assert_eq!(info.memmap_paddr, MEMMAP);
-        // RAM below the firmware window and RAM above it.
-        assert_eq!(info.memmap_entries, 2);
+        // RAM below the firmware window, RAM above it, then the range
+        // given as reserved.
+        assert_eq!(info.memmap_entries, 3);
 
-        let mut entries = [hvm_memmap_table_entry::default(); 2];
+        let mut entries = [hvm_memmap_table_entry::default(); 3];
         for (index, entry) in entries.iter_mut().enumerate() {
             let at = MEMMAP + (index * size_of::<hvm_memmap_table_entry>()) as u64;
             ram.read(at, entry.as_mut_slice()).expect("read back");
@@ -209,5 +221,8 @@ pub(crate) mod tests {
         assert_eq!((entries[0].addr, entries[0].type_), (0, E820_RAM));
         assert_eq!(entries[1].addr, LOAD_ADDRESS);
         assert_eq!(entries[1].size, (4 << 20) - LOAD_ADDRESS);
+        assert_eq!(entries[2].addr, 0xe800_0000);
+        assert_eq!(entries[2].size, 256 << 20);
+        assert_eq!(entries[2].type_, E820_RESERVED);
     }
 }

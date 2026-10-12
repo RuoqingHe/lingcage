@@ -133,6 +133,12 @@ const FIONBIO: u64 = 0x5421;
 #[cfg(target_arch = "riscv64")]
 const KVM_IRQ_LINE: u64 = 0x4008_ae61;
 
+/// `KVM_SIGNAL_MSI` is `_IOW(KVMIO, 0xa5, struct kvm_msi)`, 32 bytes,
+/// from `include/uapi/linux/kvm.h`. The device thread of an x86_64 guest
+/// sends the MSI-X message of a PCI transport through it.
+#[cfg(target_arch = "x86_64")]
+const KVM_SIGNAL_MSI: u64 = 0x4020_aea5;
+
 impl Thread {
     /// Returns the name of this thread in a `SIGSYS` report.
     fn tag(self) -> &'static str {
@@ -186,9 +192,10 @@ impl Thread {
             // The ioeventfd is polled and read, the disk is sought, read,
             // written and flushed, the channel accepts incoming connections and
             // opens, connects, sends on, receives on, shuts and closes a host
-            // socket per connection. `ioctl` is for `FIONBIO`, and on riscv64
-            // for `KVM_IRQ_LINE` which raises the line of a device. `socket`
-            // is for `AF_UNIX` only, other family is refused. `splice` with
+            // socket per connection. `ioctl` is for `FIONBIO`, on riscv64 for
+            // `KVM_IRQ_LINE` to raise the line of a device, and on x86_64
+            // for `KVM_SIGNAL_MSI` to send a message of a PCI transport.
+            // `socket` is for `AF_UNIX` only, other family is refused. `splice` with
             // `SPLICE_F_NONBLOCK` writes a log line to a pipe without waiting.
             Thread::Device { user_net, fs } => {
                 let mut list = BTreeMap::from([
@@ -211,6 +218,8 @@ impl Thread {
                             request(FIONBIO)?,
                             #[cfg(target_arch = "riscv64")]
                             request(KVM_IRQ_LINE)?,
+                            #[cfg(target_arch = "x86_64")]
+                            request(KVM_SIGNAL_MSI)?,
                         ],
                     ),
                     (libc::SYS_socket, vec![family(libc::AF_UNIX)?]),
@@ -471,6 +480,33 @@ mod tests {
             "KVM_RUN was allowed on a device thread"
         );
         assert_eq!(seeking, (-1, libc::EBADF), "lseek did not reach the kernel");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_only_device_thread_sends_msi() {
+        let send = || {
+            // SAFETY: -1 is not an open descriptor, the kernel fails the call
+            // before reading the third argument.
+            let sending = unsafe { libc::ioctl(-1, KVM_SIGNAL_MSI as _, 0) };
+            (sending as libc::c_long, errno())
+        };
+        let device = Thread::Device {
+            user_net: false,
+            fs: false,
+        };
+        let device: Answer = under(device, send);
+        assert_eq!(
+            device,
+            (-1, libc::EBADF),
+            "KVM_SIGNAL_MSI did not reach the kernel"
+        );
+        let vcpu: Answer = under(Thread::Vcpu, send);
+        assert_eq!(
+            vcpu,
+            (-1, libc::ENOSYS),
+            "KVM_SIGNAL_MSI was allowed on a vCPU thread"
+        );
     }
 
     #[test]

@@ -76,6 +76,10 @@
 - \[[#31](https://github.com/lingcage/lingcage/pull/31)\] Add virtio PCI transport:
   `devices::virtio::pci::Transport` puts a virtio device behind the capabilities and register blocks
   of a PCI function, with MSI-X interrupts, and captures its state.
+- \[[#31](https://github.com/lingcage/lingcage/pull/31)\] Add PCI bus to x86_64 guest: `Config::pci`
+  places a PCI bus, with the configuration ports at 0xcf8, ECAM at 0xe8000000 and the memory window
+  at 0xc0000000, named by the MCFG and `\_SB_.PCI0`, and `--pci` takes `on`, `off` or `auto`. Virtio
+  devices of a guest with the bus are on it, and the device thread sends their MSI-X messages.
 
 ### Changed
 
