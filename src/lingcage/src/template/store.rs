@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
-use lingcore::machine::{Channel, Config, Machine, Payload, Ports, Switch};
+use lingcore::machine::{Channel, Config, Machine, Payload, Ports, Switch, Transport};
 use lingcore::seccomp::Refusal;
 
 use crate::error::{Error, Result};
@@ -249,6 +249,7 @@ impl TemplateStore {
             channel: Some(Channel {
                 cid,
                 ports: Ports::Prefix(prefix),
+                transport: Transport::Auto,
             }),
             network: None,
             confine: Some(Refusal::Trap),

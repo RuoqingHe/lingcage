@@ -34,7 +34,7 @@ mod imp {
     use lingcore::machine::snapshot::Snapshot;
     use lingcore::machine::{
         Channel, Config, Disk, Link, Machine, MetadataConfig, Network, Payload, Ports, Rate, Share,
-        Switch, control,
+        Switch, Transport, control,
     };
     use lingcore::seccomp::Refusal;
 
@@ -176,11 +176,12 @@ mod imp {
         },
         Flag {
             name: "disk",
-            value: "FILE[,ro][,bytes=N][,ops=N]",
+            value: "FILE[,ro][,bytes=N][,ops=N][,transport=T]",
             required: false,
             help: "file attached as a virtio-blk disk, /dev/vda in the guest, given once per \
                    disk, `,ro` refuses writes, `,bytes=N` and `,ops=N` limit bytes and requests \
-                   per second, a comma in FILE is written `,,`",
+                   per second, `,transport=mmio`, `pci` or `auto` places it, a boot disk of \
+                   `--firmware` must not be `mmio`, a comma in FILE is written `,,`",
         },
         Flag {
             name: "network",
@@ -551,10 +552,14 @@ mod imp {
         fields
     }
 
-    /// Parse `--disk`, `FILE[,ro][,bytes=N][,ops=N]`. An unreadable file is
-    /// reported by the open.
+    /// Parse `--disk`, `FILE[,ro][,bytes=N][,ops=N][,transport=T]`. An
+    /// unreadable file is reported by the open.
     fn parse_disk(text: &str) -> std::result::Result<Disk, String> {
-        let shape = || format!("invalid disk {text}, use FILE[,ro][,bytes=N][,ops=N]");
+        let shape = || {
+            format!(
+                "invalid disk {text}, use FILE[,ro][,bytes=N][,ops=N][,transport=mmio|pci|auto]"
+            )
+        };
         let parts = fields(text);
         let at = parts[0].as_str();
         if at.is_empty() {
@@ -567,6 +572,9 @@ mod imp {
                 None if part == "ro" => disk.writable = false,
                 Some(("bytes", count)) => rate.bytes = parse_count(count).ok_or_else(shape)?,
                 Some(("ops", count)) => rate.requests = parse_count(count).ok_or_else(shape)?,
+                Some(("transport", "mmio")) => disk.transport = Transport::Mmio,
+                Some(("transport", "pci")) => disk.transport = Transport::Pci,
+                Some(("transport", "auto")) => disk.transport = Transport::Auto,
                 _ => return Err(shape()),
             }
         }
@@ -611,6 +619,7 @@ mod imp {
             tag: tag.to_string(),
             at: PathBuf::from(at),
             writable,
+            transport: Transport::Auto,
         })
     }
 
@@ -726,7 +735,11 @@ mod imp {
                         return Err(usage_err("--channel needs a prefix or --vsock".to_string()));
                     }
                 };
-                Some(Channel { cid, ports })
+                Some(Channel {
+                    cid,
+                    ports,
+                    transport: Transport::Auto,
+                })
             }
             None if vsock.is_empty() => None,
             None => return Err(usage_err("--vsock needs --channel".to_string())),
@@ -785,6 +798,7 @@ mod imp {
                 mac,
                 pcap: parsed.value("pcap").map(PathBuf::from),
                 metadata,
+                transport: Transport::Auto,
             });
         } else if parsed.value("mac").is_some()
             || parsed.value("pcap").is_some()
@@ -1366,6 +1380,19 @@ mod imp {
                 Payload::Kernel { cmdline, .. } if cmdline == "console=ttyS0"
             ));
             assert_eq!(config.confine, Some(Refusal::Trap));
+        }
+
+        #[test]
+        fn test_parse_disk_transport() {
+            assert_eq!(parse_disk("d.img").unwrap().transport, Transport::Auto);
+            assert_eq!(
+                parse_disk("d.img,transport=mmio").unwrap().transport,
+                Transport::Mmio
+            );
+            let disk = parse_disk("d.img,ro,transport=pci").unwrap();
+            assert_eq!(disk.transport, Transport::Pci);
+            assert!(!disk.writable);
+            assert!(parse_disk("d.img,transport=isa").is_err());
         }
 
         #[test]

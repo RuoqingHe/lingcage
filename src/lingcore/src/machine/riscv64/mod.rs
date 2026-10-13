@@ -23,7 +23,7 @@ use crate::hv::hypervisor::Hypervisor;
 use crate::hv::vcpu::Vcpu;
 use crate::hv::vm::Vm;
 use crate::machine::vmgenid::{self, VmGenId};
-use crate::machine::{BOOT_VCPU, Config, Error, Payload, Result, virtio_at, virtio_count};
+use crate::machine::{BOOT_VCPU, Config, Error, Payload, Result, virtio_at};
 use crate::mem::GuestRam;
 
 /// Start of guest RAM. Kernel is loaded `text_offset` above it, which is
@@ -70,6 +70,12 @@ pub(in crate::machine) const VIRTIO_IRQ: u8 = 3;
 /// Virtio devices the sources of this machine reach. Sources run from
 /// one, so the last is `AIA.sources` itself.
 pub(in crate::machine) const VIRTIO_DEVICES: usize = AIA.sources as usize + 1 - VIRTIO_IRQ as usize;
+
+/// Returns the MMIO address of the first virtio register block. This
+/// machine has no PCI bus, so `pci` is never set.
+pub(in crate::machine) fn virtio_base(_pci: bool) -> u64 {
+    VIRTIO_AT
+}
 
 /// Returns the source of virtio register block `slot`, or `None` once
 /// the sources of the AIA are spent. Sources here run one after
@@ -167,6 +173,7 @@ pub(in crate::machine) fn enter<V: Vcpu>(
     vcpus: &mut [V],
     kernel: &Loaded,
     genid: &VmGenId,
+    blocks: u8,
 ) -> Result<()> {
     if kernel.kernel.entry < GENID_AT + vmgenid::ROOM {
         return Err(Error::NoRoomForTree);
@@ -202,9 +209,9 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 room: COM1_SIZE,
                 line: COM1_IRQ,
             },
-            virtio: (0..virtio_count(config))
+            virtio: (0..blocks)
                 .map(|slot| fdt::Named {
-                    at: virtio_at(slot),
+                    at: virtio_at(VIRTIO_AT, slot),
                     room: mmio::SIZE,
                     line: virtio_line(slot).unwrap_or(VIRTIO_IRQ),
                 })
