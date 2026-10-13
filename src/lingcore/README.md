@@ -148,7 +148,9 @@ $ lingcore --kernel bzImage --initrd initramfs.cpio.gz --vcpus 2 --memory 1G
 With `--firmware` the guest boots an ELF firmware by the PVH protocol in place of a kernel. It takes
 a firmware with a PVH entry note, such as EDK II's `CLOUDHV.fd`; raw flash images without a PVH
 entry are refused. A guest booted this way has the CMOS clock, the PM timer and the PCI bus unless
-`--rtc=off`, `--pm-timer=off` or `--pci=off` turns one off, and its virtio devices are on the bus:
+`--rtc=off`, `--pm-timer=off` or `--pci=off` turns one off, and its virtio devices default to the
+bus. `CLOUDHV.fd` only drives virtio devices on PCI, so a boot disk must stay on the bus rather than
+using `,transport=mmio`:
 
 ```console
 $ lingcore --firmware CLOUDHV.fd --disk disk.raw --vcpus 2 --memory 2G

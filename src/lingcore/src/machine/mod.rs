@@ -135,6 +135,9 @@ pub enum Error {
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     #[error("no {0} on this architecture")]
     NoDevice(&'static str),
+    /// `Transport::Pci` selected for a virtio device in a guest with no PCI bus.
+    #[error("PCI transport selected for a virtio device, the guest has no PCI bus")]
+    NoPciBus,
     /// Failed to open or read the entropy source file.
     #[error("failed to open entropy source")]
     Entropy(#[source] std::io::Error),
@@ -258,6 +261,8 @@ pub struct Channel {
     pub cid: u64,
     /// Host sockets the ports are reached over.
     pub ports: Ports,
+    /// Transport the device is placed on.
+    pub transport: Transport,
 }
 
 /// Host sockets the ports of a channel are reached over.
@@ -287,6 +292,31 @@ pub enum Link {
     Tap(String),
 }
 
+/// Transport a virtio device is placed on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transport {
+    /// The PCI bus if the guest has one, an MMIO window otherwise.
+    #[default]
+    Auto,
+    /// An MMIO window, named by the ACPI tables or the device tree.
+    Mmio,
+    /// The PCI bus, required in the guest.
+    Pci,
+}
+
+impl Transport {
+    /// Returns whether the device goes on the PCI bus, `pci` set if the
+    /// guest has one. `Pci` without a bus is refused.
+    fn on_pci(self, pci: bool) -> Result<bool> {
+        match self {
+            Transport::Auto => Ok(pci),
+            Transport::Mmio => Ok(false),
+            Transport::Pci if pci => Ok(true),
+            Transport::Pci => Err(Error::NoPciBus),
+        }
+    }
+}
+
 /// File of the host behind a disk of a guest.
 #[derive(Debug, Clone)]
 pub struct Disk {
@@ -296,6 +326,8 @@ pub struct Disk {
     pub writable: bool,
     /// Rate limit of the disk. `None` serves it as fast as the host reads.
     pub rate: Option<Rate>,
+    /// Transport the disk is placed on.
+    pub transport: Transport,
 }
 
 impl Disk {
@@ -305,6 +337,7 @@ impl Disk {
             at: at.into(),
             writable: true,
             rate: None,
+            transport: Transport::Auto,
         }
     }
 
@@ -322,6 +355,7 @@ impl Disk {
             at: at.into(),
             writable: false,
             rate: None,
+            transport: Transport::Auto,
         }
     }
 }
@@ -335,6 +369,8 @@ pub struct Share {
     pub at: PathBuf,
     /// Set if the guest may change what is served.
     pub writable: bool,
+    /// Transport the device serving it is placed on.
+    pub transport: Transport,
 }
 
 /// Metadata service of a guest, `document` served at `ip` inside the machine
@@ -372,6 +408,8 @@ pub struct Network {
     pub pcap: Option<PathBuf>,
     /// Metadata service wrapped around the link. `None` serves no metadata.
     pub metadata: Option<MetadataConfig>,
+    /// Transport the device is placed on.
+    pub transport: Transport,
 }
 
 /// Payload the first vCPU of a guest runs. The enum is `non_exhaustive`,
@@ -519,25 +557,26 @@ fn virtio_count(config: &Config) -> u8 {
         + u8::from(config.balloon)
 }
 
-/// Returns MMIO address of virtio register block `slot`.
-fn virtio_at(slot: u8) -> u64 {
-    VIRTIO_AT + u64::from(slot) * mmio::SIZE
+/// Returns MMIO address of virtio register block `slot` of the blocks
+/// from `base`.
+fn virtio_at(base: u64, slot: u8) -> u64 {
+    base + u64::from(slot) * mmio::SIZE
 }
 
 /// Transport of a virtio device as placed, in an MMIO window or on the
 /// PCI bus.
 #[derive(Clone)]
-enum Transport {
+enum PlacedTransport {
     Mmio(Shared<mmio::Transport>),
     Pci(Shared<pci::Transport>),
 }
 
-impl Transport {
+impl PlacedTransport {
     /// Returns host descriptors of the device, see `Device::outside`.
     fn outside(&self) -> Vec<(RawFd, Interest)> {
         match self {
-            Transport::Mmio(transport) => transport.with(|t| t.outside()),
-            Transport::Pci(transport) => transport.with(|t| t.outside()),
+            PlacedTransport::Mmio(transport) => transport.with(|t| t.outside()),
+            PlacedTransport::Pci(transport) => transport.with(|t| t.outside()),
         }
     }
 
@@ -545,16 +584,16 @@ impl Transport {
     /// `Device::wake_after`.
     fn wake_after(&self) -> Option<Duration> {
         match self {
-            Transport::Mmio(transport) => transport.with(|t| t.wake_after()),
-            Transport::Pci(transport) => transport.with(|t| t.wake_after()),
+            PlacedTransport::Mmio(transport) => transport.with(|t| t.wake_after()),
+            PlacedTransport::Pci(transport) => transport.with(|t| t.wake_after()),
         }
     }
 
     /// Returns device ID and counts of the device, for a log line.
     fn counts(&self) -> (u32, Vec<(&'static str, u64)>) {
         match self {
-            Transport::Mmio(transport) => transport.with(|t| (t.device_id(), t.counts())),
-            Transport::Pci(transport) => transport.with(|t| (t.device_id(), t.counts())),
+            PlacedTransport::Mmio(transport) => transport.with(|t| (t.device_id(), t.counts())),
+            PlacedTransport::Pci(transport) => transport.with(|t| (t.device_id(), t.counts())),
         }
     }
 }
@@ -563,20 +602,21 @@ impl Transport {
 /// per queue is signalled by a write to its notify register. The device
 /// thread waits on the ioeventfds with the transport unlocked.
 struct Wired {
-    transport: Transport,
+    transport: PlacedTransport,
     /// One ioeventfd per queue. In an MMIO window it is matched by the
     /// queue index written to `QUEUE_NOTIFY`.
     ioeventfds: Vec<Arc<dyn IoeventFd>>,
 }
 
-/// Place `device` on `bus` in virtio register block `slot`, on the line
-/// the machine gives that slot, with one ioeventfd per queue bound on
-/// its `QUEUE_NOTIFY`.
+/// Place `device` on `bus` in virtio register block `slot` of the blocks
+/// from `base`, on the line the machine gives that slot, with one
+/// ioeventfd per queue bound on its `QUEUE_NOTIFY`.
 fn place_virtio<V: Vm>(
     bus: &mut Bus,
     vm: &V,
     registry: &V::IoeventFdRegistry,
     ram: &GuestRam,
+    base: u64,
     slot: u8,
     device: Box<dyn crate::devices::virtio::Device>,
 ) -> Result<Wired>
@@ -588,7 +628,11 @@ where
     let line = vm.create_irq_sender(line)?;
     let queues = device.queue_count();
     let transport = Shared::new(mmio::Transport::new(device, ram.clone(), Box::new(line)));
-    bus.place_mmio(virtio_at(slot), mmio::SIZE, Box::new(transport.clone()))?;
+    bus.place_mmio(
+        virtio_at(base, slot),
+        mmio::SIZE,
+        Box::new(transport.clone()),
+    )?;
 
     // One ioeventfd per queue. Kick without ioeventfd exits as MMIO and
     // is served by the vCPU thread.
@@ -597,14 +641,14 @@ where
         let ioeventfd = registry.create()?;
         registry.register(
             &ioeventfd,
-            virtio_at(slot) + mmio::QUEUE_NOTIFY,
+            virtio_at(base, slot) + mmio::QUEUE_NOTIFY,
             4,
             Some(u64::from(index)),
         )?;
         ioeventfds.push(Arc::new(ioeventfd));
     }
     Ok(Wired {
-        transport: Transport::Mmio(transport),
+        transport: PlacedTransport::Mmio(transport),
         ioeventfds,
     })
 }
@@ -630,7 +674,7 @@ where
     let transport = Shared::new(pci::Transport::new(device, ram.clone(), ioeventfds.clone()));
     bus.with(|bus| bus.add_device(Box::new(transport.clone())))?;
     Ok(Wired {
-        transport: Transport::Pci(transport),
+        transport: PlacedTransport::Pci(transport),
         ioeventfds,
     })
 }
@@ -1026,10 +1070,10 @@ impl<H: Hypervisor> Machine<H> {
 
         let registry = vm.create_ioeventfd_registry()?;
         let seed = File::open(ENTROPY_SOURCE).map_err(Error::Entropy)?;
-        // Each device takes the slot at its index here. Tables name
-        // `virtio_count(config)` slots in the same order.
-        let mut devices: Vec<Box<dyn crate::devices::virtio::Device>> =
-            vec![Box::new(Entropy::new(seed))];
+        // Each device is placed in this order, with the transport it asks
+        // for.
+        let mut devices: Vec<(Box<dyn crate::devices::virtio::Device>, Transport)> =
+            vec![(Box::new(Entropy::new(seed)), Transport::Auto)];
         for disk in &config.disks {
             // A read-only disk is opened read-only as well, so a write the
             // device does not refuse is one the host still would.
@@ -1042,15 +1086,21 @@ impl<H: Hypervisor> Machine<H> {
             if let Some(rate) = disk.rate {
                 block = block.at_rate(rate);
             }
-            devices.push(Box::new(block));
+            devices.push((Box::new(block), disk.transport));
         }
         if !config.ports.is_empty() {
-            devices.push(Box::new(Console::new(&config.ports).map_err(Error::Port)?));
+            devices.push((
+                Box::new(Console::new(&config.ports).map_err(Error::Port)?),
+                Transport::Auto,
+            ));
         }
         for share in &config.shares {
             #[cfg(target_os = "linux")]
-            devices.push(Box::new(
-                Fs::new(&share.tag, share.at.clone(), share.writable).map_err(Error::Share)?,
+            devices.push((
+                Box::new(
+                    Fs::new(&share.tag, share.at.clone(), share.writable).map_err(Error::Share)?,
+                ),
+                share.transport,
             ));
             #[cfg(not(target_os = "linux"))]
             let _ = share;
@@ -1075,7 +1125,10 @@ impl<H: Hypervisor> Machine<H> {
                     Box::new(named)
                 }
             };
-            devices.push(Box::new(Vsock::new(channel.cid, endpoint)));
+            devices.push((
+                Box::new(Vsock::new(channel.cid, endpoint)),
+                channel.transport,
+            ));
         }
         if let Some(network) = &config.network {
             let carrier: Box<dyn Carrier> = match &network.link {
@@ -1107,19 +1160,26 @@ impl<H: Hypervisor> Machine<H> {
                 }
                 None => carrier,
             };
-            devices.push(Box::new(Net::new(network.mac, carrier)));
+            devices.push((Box::new(Net::new(network.mac, carrier)), network.transport));
         }
         #[cfg(target_os = "linux")]
         if config.balloon {
-            devices.push(Box::new(Balloon::new()));
+            devices.push((Box::new(Balloon::new()), Transport::Auto));
         }
-        // A machine with a PCI bus has its virtio devices on it, in the
-        // same order.
+        // A device goes on the PCI bus as its transport says. The rest take
+        // the MMIO blocks in order, from a base clear of the window of the
+        // bus, and the tables name that many blocks.
+        let base = virtio_base(pci.is_some());
         let mut wired = Vec::with_capacity(devices.len());
-        for (slot, device) in devices.into_iter().enumerate() {
-            let placed = match &pci {
-                Some(pci) => place_virtio_pci(pci, &registry, &ram, device)?,
-                None => place_virtio(&mut bus, &vm, &registry, &ram, slot as u8, device)?,
+        let mut slots = 0u8;
+        for (device, transport) in devices {
+            let placed = match (&pci, transport.on_pci(pci.is_some())?) {
+                (Some(pci), true) => place_virtio_pci(pci, &registry, &ram, device)?,
+                _ => {
+                    let placed = place_virtio(&mut bus, &vm, &registry, &ram, base, slots, device)?;
+                    slots += 1;
+                    placed
+                }
             };
             wired.push(placed);
         }
@@ -1133,7 +1193,7 @@ impl<H: Hypervisor> Machine<H> {
         // command line carries no `virtio_mmio.device=` fragments, and vCPU 0
         // is entered at the kernel.
         if let Some(loaded) = &loaded {
-            enter(&ram, config, &mut vcpus, loaded, &genid)?;
+            enter(&ram, config, &mut vcpus, loaded, &genid, slots)?;
         }
         let stoppers = Arc::new(vcpus.iter().map(|vcpu| vcpu.stopper()).collect::<Vec<_>>());
         let vcpus = vcpus
@@ -1482,7 +1542,7 @@ impl<H: Hypervisor> Machine<H> {
         // captured with a chain half served. On error the thread logs and
         // returns `DeviceThread`, and the drop sets the stop order, so
         // `wait` returns it.
-        let rings: Vec<(Transport, Arc<dyn IoeventFd>, u16)> = self
+        let rings: Vec<(PlacedTransport, Arc<dyn IoeventFd>, u16)> = self
             .wired
             .iter()
             .flat_map(|wired| {
@@ -1498,7 +1558,7 @@ impl<H: Hypervisor> Machine<H> {
             .collect();
         // Each transport once, with the rings it owns, for its host
         // descriptors and deadlines. `rings` lists a device once per queue.
-        let mut outsides: Vec<(Transport, std::ops::Range<usize>)> =
+        let mut outsides: Vec<(PlacedTransport, std::ops::Range<usize>)> =
             Vec::with_capacity(self.wired.len());
         let mut first = 0;
         for wired in &self.wired {
@@ -1511,7 +1571,7 @@ impl<H: Hypervisor> Machine<H> {
         let on_pci = self
             .wired
             .iter()
-            .any(|wired| matches!(wired.transport, Transport::Pci(_)));
+            .any(|wired| matches!(wired.transport, PlacedTransport::Pci(_)));
         let msi = match on_pci {
             true => Some(self.vm.create_msi_sender()?),
             false => None,
@@ -1603,10 +1663,12 @@ impl<H: Hypervisor> Machine<H> {
                 let worked = serving.iter().try_for_each(|ring| {
                     let (transport, _, queue) = &rings[*ring];
                     match (transport, &msi) {
-                        (Transport::Mmio(transport), _) => transport.with(|t| t.notify(*queue)),
+                        (PlacedTransport::Mmio(transport), _) => {
+                            transport.with(|t| t.notify(*queue))
+                        }
                         // A PCI transport raises no line. Messages of its
                         // vectors are sent from here, with it unlocked.
-                        (Transport::Pci(transport), Some(msi)) => {
+                        (PlacedTransport::Pci(transport), Some(msi)) => {
                             let due = transport.with(|t| {
                                 t.notify(*queue);
                                 t.due()
@@ -1615,7 +1677,7 @@ impl<H: Hypervisor> Machine<H> {
                                 .try_for_each(|(addr, data)| msi.send(*addr, *data))
                                 .map_err(std::io::Error::other)
                         }
-                        (Transport::Pci(_), None) => Err(std::io::Error::other(
+                        (PlacedTransport::Pci(_), None) => Err(std::io::Error::other(
                             "PCI transport is served with no MSI sender",
                         )),
                     }
@@ -1955,6 +2017,7 @@ mod tests {
                         tag: format!("tag{at}"),
                         at: PathBuf::from("/tmp"),
                         writable: false,
+                        transport: Transport::Auto,
                     })
                     .collect(),
                 ports: vec![(
@@ -2029,6 +2092,7 @@ mod tests {
                     channel: Some(Channel {
                         cid,
                         ports: Ports::Named(Vec::new()),
+                        transport: Transport::Auto,
                     }),
                     ..Default::default()
                 };
@@ -2158,7 +2222,7 @@ mod tests {
             Box::new(NoLine),
         ));
         machine.wired.push(Wired {
-            transport: Transport::Mmio(transport),
+            transport: PlacedTransport::Mmio(transport),
             ioeventfds: Vec::new(),
         });
         machine.start().expect("start the guest");
@@ -2188,6 +2252,16 @@ mod tests {
                 Err(Error::NoKernel)
             ));
         }
+    }
+
+    #[test]
+    fn test_transport_follows_bus() {
+        for pci in [false, true] {
+            assert_eq!(Transport::Auto.on_pci(pci).unwrap(), pci);
+            assert!(!Transport::Mmio.on_pci(pci).unwrap());
+        }
+        assert!(Transport::Pci.on_pci(true).unwrap());
+        assert!(matches!(Transport::Pci.on_pci(false), Err(Error::NoPciBus)));
     }
 
     #[cfg(target_arch = "x86_64")]

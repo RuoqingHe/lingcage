@@ -31,7 +31,7 @@ use crate::hv::hypervisor::Hypervisor;
 use crate::hv::vcpu::Vcpu;
 use crate::hv::vm::Vm;
 use crate::machine::vmgenid::VmGenId;
-use crate::machine::{BOOT_VCPU, Config, Error, Payload, Result, virtio_at, virtio_count};
+use crate::machine::{BOOT_VCPU, Config, Error, Payload, Result, virtio_at};
 use crate::mem::GuestRam;
 
 /// End of low RAM. Window from here to 4 GiB holds the I/O APIC and the
@@ -88,6 +88,20 @@ const PCI_ECAM_SIZE: u64 = 1 << 20;
 /// Bytes from `PCI_ECAM_AT` reported as reserved to firmware, the room
 /// 256 buses would take.
 const PCI_ECAM_RESERVED: u64 = 256 << 20;
+
+/// MMIO address of the first virtio register block of a guest with a PCI
+/// bus, above the ECAM room, since the memory window of the bus covers
+/// `VIRTIO_AT`.
+const VIRTIO_BESIDE_PCI_AT: u64 = PCI_ECAM_AT + PCI_ECAM_RESERVED;
+
+/// Returns the MMIO address of the first virtio register block, `pci` set if
+/// the guest has a PCI bus.
+pub(in crate::machine) fn virtio_base(pci: bool) -> u64 {
+    match pci {
+        true => VIRTIO_BESIDE_PCI_AT,
+        false => VIRTIO_AT,
+    }
+}
 
 /// IRQ of the first serial console, `ttyS0`.
 pub(in crate::machine) const COM1_IRQ: u8 = 4;
@@ -231,19 +245,16 @@ where
 /// long mode. The tables name devices on the bus with their lines, so
 /// command line carries no `virtio_mmio.device=` fragments. A firmware
 /// is entered in protected mode, with the start info naming the RSDP.
-/// With a PCI bus the tables name it in place of the virtio blocks.
+/// The tables name the PCI bus and `blocks` virtio register blocks.
 pub(in crate::machine) fn enter<V: Vcpu>(
     ram: &GuestRam,
     config: &Config,
     vcpus: &mut [V],
     kernel: &Loaded,
     genid: &VmGenId,
+    blocks: u8,
 ) -> Result<()> {
     let pci = config.pci.placed(&config.payload);
-    let virtio = match pci {
-        true => 0,
-        false => virtio_count(config),
-    };
     acpi::lay(
         ram,
         &acpi::Parts {
@@ -263,9 +274,9 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 room: u64::from(COM1_SIZE),
                 line: Some(COM1_IRQ),
             },
-            virtio: (0..virtio)
+            virtio: (0..blocks)
                 .map(|slot| acpi::Named {
-                    at: virtio_at(slot),
+                    at: virtio_at(virtio_base(pci), slot),
                     room: mmio::SIZE,
                     line: virtio_line(slot),
                 })
@@ -748,6 +759,114 @@ mod tests {
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]
     #[test]
+    fn test_mmio_disk_beside_pci_bus() {
+        // A firmware reads the magic of the first virtio register block,
+        // the disk asked onto MMIO, then powers off. Blocks of a guest with a
+        // PCI bus start above its ECAM room.
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use crate::boot::pvh::tests::firmware;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        /// Sink for the test to read back after the run.
+        #[derive(Clone)]
+        struct Tap(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Tap {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let program = [
+            0xa1, 0x00, 0x00, 0x00, 0xf8, // mov eax, [0xf8000000]
+            0x89, 0xc1, // mov ecx, eax
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xba, 0x00, 0x06, 0x00, 0x00, // mov edx, 0x600
+            0xb0, 0x34, // mov al, 0x34
+            0xee, // out dx, al
+            0xf4, // hlt
+        ];
+        let id = std::process::id();
+        let image = std::env::temp_dir().join(format!("lingcore-mmio-firmware-{id}"));
+        std::fs::write(&image, firmware(&program, 0x10_0000, Some(0x10_0000)))
+            .expect("write the firmware image");
+        let disk = std::env::temp_dir().join(format!("lingcore-mmio-disk-{id}"));
+        std::fs::write(&disk, vec![0u8; 1 << 20]).expect("write the disk");
+
+        let console = Tap(Arc::new(Mutex::new(Vec::new())));
+        let config = Config {
+            vcpus: 1,
+            payload: Payload::Firmware {
+                image: image.clone(),
+            },
+            disks: vec![Disk {
+                transport: Transport::Mmio,
+                ..Disk::writable(&disk)
+            }],
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let mut machine = Machine::new(&hv, &config, console.clone()).expect("assemble the guest");
+        std::fs::remove_file(&image).expect("remove the firmware image");
+
+        machine.start().expect("start");
+        assert_eq!(machine.wait().expect("run"), VmExit::Shutdown);
+        std::fs::remove_file(&disk).expect("remove the disk");
+        assert_eq!(
+            console.0.lock().unwrap().as_slice(),
+            b"virt",
+            "no virtio register block above the ECAM room"
+        );
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_reject_pci_transport_without_bus() {
+        use crate::boot::bzimage::tests::bzimage;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let id = std::process::id();
+        let image = std::env::temp_dir().join(format!("lingcore-no-bus-{id}"));
+        std::fs::write(&image, bzimage(&[0u8; 0x200])).expect("write the kernel image");
+        let disk = std::env::temp_dir().join(format!("lingcore-no-bus-disk-{id}"));
+        std::fs::write(&disk, vec![0u8; 1 << 20]).expect("write the disk");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            disks: vec![Disk {
+                transport: Transport::Pci,
+                ..Disk::writable(&disk)
+            }],
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let made = Machine::new(&hv, &config, Vec::new());
+        std::fs::remove_file(&image).expect("remove the kernel image");
+        std::fs::remove_file(&disk).expect("remove the disk");
+        assert!(matches!(made, Err(Error::NoPciBus)));
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
     fn test_firmware_entered_by_pvh_protocol() {
         // Make sure a firmware runs 32-bit code with the start info at `ebx`.
         use std::io;
@@ -918,6 +1037,7 @@ mod tests {
             channel: Some(Channel {
                 cid: 3,
                 ports: Ports::Prefix(at.join("vs")),
+                transport: Transport::Auto,
             }),
             ..Default::default()
         };
@@ -938,6 +1058,7 @@ mod tests {
             mac: None,
             pcap: None,
             metadata: None,
+            transport: Transport::Auto,
         });
         assert!(Machine::new(&hv, &config, Vec::new()).is_err());
         assert!(!at.join("vs").exists(), "a refused guest left its prefix");
@@ -947,6 +1068,7 @@ mod tests {
         config.channel = Some(Channel {
             cid: 3,
             ports: Ports::Named(vec![(5000, at.join("first"), Reach::Listen)]),
+            transport: Transport::Auto,
         });
         let machine = Machine::new(&hv, &config, Vec::new()).expect("assemble the guest");
         assert_eq!(
@@ -965,6 +1087,7 @@ mod tests {
                 (5000, at.join("first"), Reach::Listen),
                 (5001, at.join("held"), Reach::Listen),
             ]),
+            transport: Transport::Auto,
         });
         assert!(matches!(
             Machine::new(&hv, &config, Vec::new()),

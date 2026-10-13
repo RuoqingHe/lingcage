@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use lingcore::hv::backend::kvm::hypervisor::KvmHv;
 use lingcore::hv::vcpu::VmExit;
-use lingcore::machine::{Channel, Config, Machine, Payload, Ports, State, Switch};
+use lingcore::machine::{Channel, Config, Machine, Payload, Ports, State, Switch, Transport};
 use lingcore::seccomp::Refusal;
 
 use crate::error::{Error, Result};
@@ -553,6 +553,7 @@ fn assemble(
         channel: Some(Channel {
             cid,
             ports: Ports::Prefix(vsock_prefix.clone()),
+            transport: Transport::Auto,
         }),
         network: None,
         confine: Some(Refusal::Trap),

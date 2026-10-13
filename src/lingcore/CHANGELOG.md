@@ -80,6 +80,11 @@
   places a PCI bus, with the configuration ports at 0xcf8, ECAM at 0xe8000000 and the memory window
   at 0xc0000000, named by the MCFG and `\_SB_.PCI0`, and `--pci` takes `on`, `off` or `auto`. Virtio
   devices of a guest with the bus are on it, and the device thread sends their MSI-X messages.
+- \[[#32](https://github.com/lingcage/lingcage/pull/32)\] Add transport choice to virtio devices:
+  `Disk`, `Share`, `Network` and `Channel` take `transport`, and `,transport=` on `--disk` takes
+  `mmio`, `pci` or `auto`. `Transport::Auto` puts the device on the PCI bus of a guest with one,
+  `Transport::Mmio` in an MMIO block, from 0xf8000000 in a guest with a PCI bus, and
+  `Transport::Pci` is refused in a guest without a bus. `machine::Error` takes `NoPciBus`.
 
 ### Changed
 
@@ -108,6 +113,8 @@
   device: an x86_64 guest is a hardware-reduced ACPI machine, powered off through the shutdown
   device at port 0x600. `devices::pm1` is removed, breaking the 0.2.0 API. A snapshot holding the
   PM1 block is refused on restore.
+- \[[#32](https://github.com/lingcage/lingcage/pull/32)\] `Disk`, `Share`, `Network` and `Channel`
+  take `transport`, a `Transport` choosing `Auto`, `Mmio` or `Pci`, breaking the 0.2.0 API.
 
 ### Fixed
 
