@@ -5,7 +5,6 @@
 //! Guest physical address space, as KVM memory slots.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, kvm_userspace_memory_region};
@@ -28,7 +27,6 @@ struct Slot {
 /// ioctls address a region by slot number.
 pub struct KvmMemory {
     vm: Arc<VmFd>,
-    next_slot: AtomicU32,
     slots: Mutex<HashMap<u64, Slot>>,
 }
 
@@ -37,7 +35,6 @@ impl KvmMemory {
     pub(in crate::hv::backend::kvm) fn new(vm: Arc<VmFd>) -> Self {
         KvmMemory {
             vm,
-            next_slot: AtomicU32::new(0),
             slots: Mutex::new(HashMap::new()),
         }
     }
@@ -45,7 +42,12 @@ impl KvmMemory {
 
 impl VmMemory for KvmMemory {
     fn mem_map(&self, gpa: u64, size: u64, hva: usize, opt: MemMapOption) -> Result<()> {
-        let slot = self.next_slot.fetch_add(1, Ordering::SeqCst);
+        let mut slots = self.slots.lock().unwrap();
+        // Reuse released slot IDs so repeated map and unmap calls do not
+        // exhaust the slots of a VM.
+        let slot = (0..=slots.len() as u32)
+            .find(|index| slots.values().all(|slot| slot.index != *index))
+            .expect("one more slot than the number in use");
         let mut flags = 0u32;
         if opt.log_dirty {
             flags |= KVM_MEM_LOG_DIRTY_PAGES;
@@ -67,10 +69,7 @@ impl VmMemory for KvmMemory {
                 .set_user_memory_region(region)
                 .map_err(kvm_err("KVM_SET_USER_MEMORY_REGION"))?
         };
-        self.slots
-            .lock()
-            .unwrap()
-            .insert(gpa, Slot { index: slot, size });
+        slots.insert(gpa, Slot { index: slot, size });
         Ok(())
     }
 
@@ -89,14 +88,10 @@ impl VmMemory for KvmMemory {
     }
 
     fn unmap(&self, gpa: u64, _size: u64) -> Result<()> {
-        let slot = self
-            .slots
-            .lock()
-            .unwrap()
-            .remove(&gpa)
-            .ok_or(Error::Unregistered {
-                at: "at that guest address",
-            })?;
+        let mut slots = self.slots.lock().unwrap();
+        let slot = *slots.get(&gpa).ok_or(Error::Unregistered {
+            at: "at that guest address",
+        })?;
         let region = kvm_userspace_memory_region {
             slot: slot.index,
             flags: 0,
@@ -110,6 +105,7 @@ impl VmMemory for KvmMemory {
                 .set_user_memory_region(region)
                 .map_err(kvm_err("KVM_SET_USER_MEMORY_REGION"))?
         };
+        slots.remove(&gpa);
         Ok(())
     }
 }
@@ -128,6 +124,29 @@ mod tests {
     use crate::hv::vm::Vm;
 
     const PAGE: usize = 4096;
+
+    #[test]
+    fn test_reuses_memory_slots_after_unmap() {
+        let hv = KvmHv::new().expect("KVM");
+        let vm = hv.create_vm().expect("VM");
+        let memory = vm.create_vm_memory().expect("memory");
+        let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+        // SAFETY: nonzero allocation, retained until every slot is removed.
+        let host = unsafe { alloc_zeroed(layout) };
+        assert!(!host.is_null());
+        for index in 0..1024 {
+            let gpa = 0x1_0000_0000 + index * PAGE as u64;
+            memory
+                .mem_map(gpa, PAGE as u64, host as usize, MemMapOption::default())
+                .unwrap();
+            assert_eq!(memory.slots.lock().unwrap()[&gpa].index, 0);
+            memory.unmap(gpa, PAGE as u64).unwrap();
+        }
+        // SAFETY: all slots were removed and this is the original layout.
+        unsafe {
+            dealloc(host, layout);
+        }
+    }
 
     #[test]
     fn test_map_unmap_guest_memory() {
