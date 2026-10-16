@@ -701,9 +701,9 @@ mod tests {
     #[test]
     fn test_refused_msr_reported() {
         const KERNEL_GS_BASE: u32 = 0xc000_0102;
-        /// Bit 47 set and bits above it clear, which is not canonical, so KVM
-        /// refuses the write.
-        const CROOKED: u64 = 0xdead_beef_0000;
+        /// Bit 63 set with bits 47 and 56 clear is noncanonical with both
+        /// 48-bit and 57-bit virtual addresses, so KVM refuses the write.
+        const CROOKED: u64 = 1 << 63;
 
         let hv = KvmHv::new().expect("open /dev/kvm");
         let vm = hv.create_vm().expect("guest");
