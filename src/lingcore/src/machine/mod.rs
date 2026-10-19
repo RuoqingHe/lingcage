@@ -138,6 +138,10 @@ pub enum Error {
     /// `Transport::Pci` selected for a virtio device in a guest with no PCI bus.
     #[error("PCI transport selected for a virtio device, the guest has no PCI bus")]
     NoPciBus,
+    /// `Config::max_phys_bits` is outside 32 to 52 bits or below the RAM of
+    /// the guest, or the hypervisor reports no width to limit.
+    #[error("invalid physical address width: {0}")]
+    PhysicalAddressWidth(&'static str),
     /// Failed to open or read the entropy source file.
     #[error("failed to open entropy source")]
     Entropy(#[source] std::io::Error),
@@ -505,6 +509,10 @@ pub struct Config {
     /// PCI bus, x86_64 only. The virtio devices of a guest with one are on
     /// it, with the virtio PCI transport.
     pub pci: Switch,
+    /// Physical address width of an x86_64 guest, in bits, capped at the
+    /// width of the host and reported through CPUID. `None` keeps the
+    /// width of the host.
+    pub max_phys_bits: Option<u8>,
     /// Files backing the disks of the guest, in the order the guest sees
     /// them. At most `DISKS` of them.
     pub disks: Vec<Disk>,
@@ -534,6 +542,7 @@ impl Default for Config {
             rtc: Switch::Auto,
             pm_timer: Switch::Auto,
             pci: Switch::Auto,
+            max_phys_bits: None,
             disks: Vec::new(),
             shares: Vec::new(),
             ports: Vec::new(),
@@ -995,6 +1004,10 @@ impl<H: Hypervisor> Machine<H> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         if config.pci == Switch::On {
             return Err(Error::NoDevice("PCI bus"));
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if config.max_phys_bits.is_some() {
+            return Err(Error::PhysicalAddressWidth("x86_64 only"));
         }
         if config.disks.len() > DISKS {
             return Err(Error::TooManyDisks(config.disks.len()));
@@ -2354,6 +2367,32 @@ mod tests {
         assert!(matches!(
             Machine::new(&hv, &config, Vec::new()),
             Err(Error::NoDevice(_))
+        ));
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    #[test]
+    fn test_reject_address_width() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            max_phys_bits: Some(40),
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Machine::new(&hv, &config, Vec::new()),
+            Err(Error::PhysicalAddressWidth(_))
         ));
     }
 

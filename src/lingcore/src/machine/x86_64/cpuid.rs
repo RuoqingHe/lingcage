@@ -10,6 +10,42 @@
 //! as a firmware bug, so the fields are set to the vCPU index.
 
 use crate::hv::arch::CpuidEntry;
+use crate::machine::{Error, Result};
+
+/// CPUID leaf reporting physical and linear address sizes.
+const ADDRESS_SIZES: u32 = 0x8000_0008;
+
+/// Report at most `limit` bits of physical address in `leaves`, and
+/// return the width reported. GuestPhysAddrSize, when given, may be
+/// narrower than PhysAddrSize.
+pub(in crate::machine::x86_64) fn limit_phys_bits(
+    leaves: &mut [CpuidEntry],
+    limit: u8,
+) -> Result<u8> {
+    if !(32..=52).contains(&limit) {
+        return Err(Error::PhysicalAddressWidth("expected 32 to 52 bits"));
+    }
+    let width = leaves
+        .iter_mut()
+        .find(|leaf| leaf.function == ADDRESS_SIZES)
+        .ok_or(Error::PhysicalAddressWidth(
+            "backend does not report its address width",
+        ))?;
+    let physical = width.eax as u8;
+    let guest = (width.eax >> 16) as u8;
+    let supported = if guest == 0 {
+        physical
+    } else {
+        physical.min(guest)
+    };
+    if !(32..=52).contains(&supported) {
+        return Err(Error::PhysicalAddressWidth("invalid backend address width"));
+    }
+    let bits = supported.min(limit);
+    // Preserve linear-address width and reserved fields.
+    width.eax = (width.eax & !0x00ff_00ff) | u32::from(bits) | (u32::from(bits) << 16);
+    Ok(bits)
+}
 
 /// Leaf 1, EBX bits 31:24 hold the initial APIC ID.
 const FEATURES: u32 = 0x1;
@@ -59,6 +95,34 @@ pub fn for_vcpu(host: &[CpuidEntry], index: u16) -> Vec<CpuidEntry> {
 mod tests {
     use crate::machine::x86_64::cpuid::*;
 
+    #[test]
+    fn test_physical_limit_preserves_linear_width() {
+        // Limit physical widths without changing linear or reserved bits.
+        for native in [36, 40, 46, 52] {
+            for limit in [36, 40, 52] {
+                let mut leaves = vec![CpuidEntry {
+                    function: ADDRESS_SIZES,
+                    eax: 0xa500_3900 | u32::from(native),
+                    ..Default::default()
+                }];
+                let expected = limit.min(native);
+                assert_eq!(limit_phys_bits(&mut leaves, limit).unwrap(), expected);
+                assert_eq!(leaves[0].eax & 0xff00_ff00, 0xa500_3900);
+                assert_eq!(leaves[0].eax as u8, expected);
+                assert_eq!((leaves[0].eax >> 16) as u8, expected);
+            }
+        }
+        let mut leaves = vec![CpuidEntry {
+            function: ADDRESS_SIZES,
+            eax: 0x0028_3930,
+            ..Default::default()
+        }];
+        assert_eq!(limit_phys_bits(&mut leaves, 52).unwrap(), 40);
+        assert!(limit_phys_bits(&mut leaves, 31).is_err());
+        assert!(limit_phys_bits(&mut leaves, 53).is_err());
+        assert!(limit_phys_bits(&mut [], 52).is_err());
+    }
+
     /// Host leaves carrying APIC ID 3, fixed so that the test does not
     /// depend on the machine it runs on.
     fn host() -> Vec<CpuidEntry> {
@@ -82,7 +146,7 @@ mod tests {
                 ..Default::default()
             },
             CpuidEntry {
-                function: 0x8000_0008,
+                function: ADDRESS_SIZES,
                 eax: 0x0000_3030,
                 ..Default::default()
             },
@@ -126,7 +190,7 @@ mod tests {
         assert_eq!(leaves.len(), 4);
         let other = leaves
             .iter()
-            .find(|l| l.function == 0x8000_0008)
+            .find(|l| l.function == ADDRESS_SIZES)
             .expect("leaf");
         assert_eq!({ other.eax }, 0x0000_3030, "unrelated leaf changed");
     }

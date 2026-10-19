@@ -197,7 +197,17 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
     config: &Config,
 ) -> Result<Vec<<H::Vm as Vm>::Vcpu>> {
     vm.enable_in_kernel_irqchip()?;
-    let host = hv.supported_cpuid()?;
+    let mut host = hv.supported_cpuid()?;
+    if let Some(limit) = config.max_phys_bits {
+        let bits = cpuid::limit_phys_bits(&mut host, limit)?;
+        // RAM above the width is out of reach of the guest.
+        if layout(config.memory)
+            .iter()
+            .any(|&(at, size)| at + size > 1 << bits)
+        {
+            return Err(Error::PhysicalAddressWidth("RAM above the width"));
+        }
+    }
     let mut vcpus = Vec::with_capacity(usize::from(config.vcpus));
     for index in 0..config.vcpus {
         let mut vcpu = vm.create_vcpu(index)?;
@@ -720,6 +730,50 @@ mod tests {
                 "guest read {console:x?} with {pm_timer:?}"
             );
         }
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_cpuid_reports_address_width_limit() {
+        // Guest sends the physical address width of CPUID leaf 0x80000008.
+        let program = [
+            0xb8, 0x08, 0x00, 0x00, 0x80, // mov eax, 0x80000008
+            0x0f, 0xa2, // cpuid
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xee, // out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        let (exit, console) = run_on_ports("phys-bits", &program, |config| {
+            config.max_phys_bits = Some(36);
+        });
+        assert_eq!(exit, VmExit::Shutdown);
+        assert_eq!(console, [36]);
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_reject_ram_above_address_width() {
+        use crate::boot::bzimage::tests::bzimage;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let image = std::env::temp_dir().join(format!("lingcore-width-{}", std::process::id()));
+        std::fs::write(&image, bzimage(&[0u8; 0x200])).expect("write the kernel image");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            // RAM past 3 GiB goes above 4 GiB.
+            memory: (3 << 30) + (16 << 20),
+            max_phys_bits: Some(32),
+            confine: None,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let made = Machine::new(&hv, &config, Vec::new());
+        std::fs::remove_file(&image).expect("remove the kernel image");
+        assert!(matches!(made, Err(Error::PhysicalAddressWidth(_))));
     }
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]

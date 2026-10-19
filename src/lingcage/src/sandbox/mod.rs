@@ -547,6 +547,7 @@ fn assemble(
         rtc: Switch::Auto,
         pm_timer: Switch::Auto,
         pci: Switch::Auto,
+        max_phys_bits: None,
         disks: Vec::new(),
         shares: Vec::new(),
         ports: Vec::new(),
