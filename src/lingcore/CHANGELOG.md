@@ -85,6 +85,9 @@
   `mmio`, `pci` or `auto`. `Transport::Auto` puts the device on the PCI bus of a guest with one,
   `Transport::Mmio` in an MMIO block, from 0xf8000000 in a guest with a PCI bus, and
   `Transport::Pci` is refused in a guest without a bus. `machine::Error` takes `NoPciBus`.
+- \[[#35](https://github.com/lingcage/lingcage/pull/35)\] Add guest physical address limit:
+  `Config::max_phys_bits` and `--max-phys-bits` narrow the physical address width CPUID reports to
+  an x86_64 guest, and RAM above it is refused. `machine::Error` takes `PhysicalAddressWidth`.
 
 ### Changed
 

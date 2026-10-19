@@ -151,6 +151,13 @@ mod imp {
             help: "PCI bus the virtio devices go on, x86_64 only, auto places it for a firmware",
         },
         Flag {
+            name: "max-phys-bits",
+            value: "BITS",
+            required: false,
+            help: "physical address width of an x86_64 guest, 32 to 52, at most the width of the \
+                   host",
+        },
+        Flag {
             name: "initrd",
             value: "I",
             required: false,
@@ -774,6 +781,12 @@ mod imp {
         };
         if let Some(memory) = parsed.value("memory") {
             config.memory = parse_memory(memory).map_err(usage_err)?;
+        }
+        if let Some(bits) = parsed.value("max-phys-bits") {
+            config.max_phys_bits = match bits.parse::<u8>() {
+                Ok(bits) if (32..=52).contains(&bits) => Some(bits),
+                _ => return Err(usage_err(format!("invalid --max-phys-bits {bits}"))),
+            };
         }
         if let Some(vcpus) = parsed.value("vcpus") {
             config.vcpus = match vcpus.parse::<u16>() {
@@ -1494,6 +1507,31 @@ mod imp {
                     matches!(outcome, Err(CliError::Usage { .. })),
                     "{flag} taken beside a firmware"
                 );
+            }
+        }
+
+        #[test]
+        fn test_max_phys_bits_flag() {
+            let args: Vec<String> = ["--kernel", "bzImage", "--max-phys-bits", "40"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let config = config_of(&parse(&args).unwrap()).unwrap();
+            assert_eq!(config.max_phys_bits, Some(40));
+
+            for bad in [
+                "--max-phys-bits=wide",
+                "--max-phys-bits=64",
+                "--max-phys-bits=31",
+            ] {
+                let args: Vec<String> = ["--kernel", "bzImage", bad]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                assert!(matches!(
+                    config_of(&parse(&args).unwrap()),
+                    Err(CliError::Usage { .. })
+                ));
             }
         }
 
