@@ -50,14 +50,9 @@ impl Msix {
         let capability = pci.add_capability(CAPABILITY_MSIX, &body);
         pci.set_writable(capability + 3, MSIX_ENABLE | MSIX_FUNCTION_MASK);
 
-        // Each vector is masked out of reset.
-        let mut table = vec![0u8; vectors * ENTRY];
-        for vector in 0..vectors {
-            table[vector * ENTRY + ENTRY_CONTROL] = 1;
-        }
         Msix {
             capability,
-            table,
+            table: new_table(vectors),
             pending: vec![false; vectors],
         }
     }
@@ -87,9 +82,14 @@ impl Msix {
         control & MSIX_ENABLE != 0 && control & MSIX_FUNCTION_MASK == 0
     }
 
+    /// Returns table entry of `vector`.
+    fn entry(&self, vector: usize) -> &[u8; ENTRY] {
+        &self.table.as_chunks::<ENTRY>().0[vector]
+    }
+
     /// Returns whether `vector` is pending and the guest has it unmasked.
     fn sendable(&self, vector: usize) -> bool {
-        self.pending[vector] && self.table[vector * ENTRY + ENTRY_CONTROL] & 1 == 0
+        self.pending[vector] && !masked(self.entry(vector))
     }
 
     /// Returns whether `due` has a message to return.
@@ -109,11 +109,7 @@ impl Msix {
                 continue;
             }
             self.pending[vector] = false;
-            let entry = &self.table[vector * ENTRY..(vector + 1) * ENTRY];
-            messages.push((
-                u64::from_le_bytes(entry[0..8].try_into().expect("eight bytes")),
-                u32::from_le_bytes(entry[8..12].try_into().expect("four bytes")),
-            ));
+            messages.push(message(self.entry(vector)));
         }
         messages
     }
@@ -126,19 +122,7 @@ impl Msix {
     /// Handle a write of `size` bytes at `offset` of the table. Of
     /// `Vector Control` only the mask bit is kept.
     pub fn write_table(&mut self, offset: u64, size: u8, value: u64) {
-        for index in 0..u64::from(size.min(8)) {
-            let at = (offset + index) as usize;
-            if at >= self.table.len() {
-                break;
-            }
-            let byte = (value >> (index * 8)) as u8;
-            let field = at % ENTRY;
-            if field < ENTRY_CONTROL {
-                self.table[at] = byte;
-            } else if field == ENTRY_CONTROL {
-                self.table[at] = byte & 1;
-            }
-        }
+        write_table(&mut self.table, offset, size, value);
     }
 
     /// Returns a read of `size` bytes at `offset` of the pending bits, one
@@ -175,12 +159,61 @@ impl Msix {
     }
 }
 
+/// Returns a table with each vector masked.
+fn new_table(vectors: usize) -> Vec<u8> {
+    let mut table = vec![0; vectors * ENTRY];
+    for vector in table.as_chunks_mut::<ENTRY>().0 {
+        vector[ENTRY_CONTROL] = 1;
+    }
+    table
+}
+
+/// Returns the address and data of the message of table `entry`.
+fn message(entry: &[u8; ENTRY]) -> (u64, u32) {
+    (
+        u64::from_le_bytes(entry[0..8].try_into().expect("eight bytes")),
+        u32::from_le_bytes(entry[8..12].try_into().expect("four bytes")),
+    )
+}
+
+/// Returns whether table `entry` masks its vector.
+fn masked(entry: &[u8; ENTRY]) -> bool {
+    entry[ENTRY_CONTROL] & 1 != 0
+}
+
+/// Write `size` bytes of `value` at `offset` of `table`, keeping the
+/// reserved bits of `Vector Control`.
+fn write_table(table: &mut [u8], offset: u64, size: u8, value: u64) {
+    for index in 0..u64::from(size.min(8)) {
+        let Some(at) = offset
+            .checked_add(index)
+            .and_then(|at| usize::try_from(at).ok())
+        else {
+            break;
+        };
+        let Some(entry) = table.get_mut(at) else {
+            break;
+        };
+        let byte = (value >> (index * 8)) as u8;
+        let field = at % ENTRY;
+        if field < ENTRY_CONTROL {
+            *entry = byte;
+        } else if field == ENTRY_CONTROL {
+            *entry = byte & 1;
+        }
+    }
+}
+
 /// Returns a read of `size` bytes at `offset` of `bytes`, zero for the
 /// bytes past its end.
 fn read_bytes(bytes: &[u8], offset: u64, size: u8) -> u64 {
     let mut value = 0u64;
     for index in 0..u64::from(size.min(8)) {
-        let Some(byte) = bytes.get((offset + index) as usize) else {
+        let Some(byte) = offset
+            .checked_add(index)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| bytes.get(at))
+        else {
             break;
         };
         value |= u64::from(*byte) << (index * 8);
@@ -202,6 +235,20 @@ mod tests {
         let mut pci = PciConfiguration::new(VENDOR, DEVICE, CLASS_UNCLASSIFIED, 0, VENDOR, DEVICE);
         let msix = Msix::new(&mut pci, 2, 0x4000, 0x5000);
         (pci, msix)
+    }
+
+    #[test]
+    fn test_partial_table_writes_preserve_reserved_bits() {
+        let mut table = new_table(2);
+        // A write crossing entries must preserve reserved control bytes and
+        // still update the address of the next vector.
+        write_table(&mut table, 11, 8, u64::MAX);
+        assert_eq!(read_bytes(&table, 12, 4), 1);
+        assert_eq!(read_bytes(&table, 16, 4), 0x00ff_ffff);
+        let before = table.clone();
+        write_table(&mut table, u64::MAX, 8, u64::MAX);
+        assert_eq!(table, before);
+        assert_eq!(read_bytes(&table, u64::MAX, 8), 0);
     }
 
     #[test]
