@@ -13,7 +13,7 @@ use std::time::Duration;
 use log::warn;
 
 use crate::devices::pci::msix::Msix;
-use crate::devices::pci::{PciConfiguration, PciDevice};
+use crate::devices::pci::{PciBar, PciConfiguration, PciDevice};
 use crate::devices::virtio::Device;
 use crate::devices::virtio::transport::{Core, QueueRegister, SlotState};
 use crate::devices::{Blob, Device as BusDevice, Error as BusError, Result as BusResult};
@@ -539,8 +539,8 @@ impl PciDevice for Transport {
         self.wake_if_due()
     }
 
-    fn bar(&self) -> Option<(u64, u64)> {
-        self.pci.bar()
+    fn bars(&self) -> Vec<PciBar> {
+        self.pci.bars()
     }
 }
 
@@ -1049,7 +1049,15 @@ mod tests {
             vec![fds[0].clone()],
         );
         taken_up.restore(&blob).expect("restore");
-        assert_eq!(taken_up.bar(), Some((0xc001_0000, u64::from(BAR_SIZE))));
+        assert_eq!(
+            taken_up.bars(),
+            [PciBar {
+                index: 0,
+                address: 0xc001_0000,
+                size: u64::from(BAR_SIZE),
+                io: false,
+            }]
+        );
         assert_eq!(reg(&mut taken_up, COMMON + QUEUE_ENABLE, 2), 1);
         assert_eq!(reg(&mut taken_up, COMMON + QUEUE_MSIX_VECTOR, 2), 1);
 

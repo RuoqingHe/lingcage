@@ -4,7 +4,7 @@
 
 //! PCI bus of a guest booted through firmware. The configuration space of
 //! a device is reached through the port pair at `0xcf8` or the ECAM window,
-//! and the guest places its BAR in the memory window of the bus.
+//! and the guest places its BARs in the memory window of the bus.
 
 pub mod msix;
 
@@ -71,8 +71,9 @@ const IO_KIND: &str = "pci-config-io";
 /// reported as `WrongVersion`.
 const STATE_VERSION: u32 = 1;
 
-/// Device on the PCI bus. `Device::read` and `Device::write` reach the
-/// memory decoded by its BAR, at an offset from the start of the BAR.
+/// Device on the PCI bus. `read_bar` and `write_bar` reach the BARs that
+/// `bars` names, at an offset from the start of the BAR. They default to
+/// `Device::read` and `Device::write`, for a device with one BAR.
 pub trait PciDevice: Device {
     /// Returns a read of `size` bytes at `offset` of the configuration space.
     fn read_config(&mut self, offset: u64, size: u8) -> u32;
@@ -80,11 +81,39 @@ pub trait PciDevice: Device {
     /// Handle a write of `size` bytes at `offset` of the configuration space.
     fn write_config(&mut self, offset: u64, size: u8, value: u32) -> io::Result<()>;
 
-    /// Returns guest address and size of the memory the device decodes.
-    /// Default returns `None`, a device without BAR.
-    fn bar(&self) -> Option<(u64, u64)> {
-        None
+    /// Returns the BARs the device decodes, by default none.
+    fn bars(&self) -> Vec<PciBar> {
+        Vec::new()
     }
+
+    /// Returns a read of `size` bytes at `offset` of BAR `bar`.
+    fn read_bar(&mut self, _bar: u8, offset: u64, size: u8) -> u64 {
+        self.read(offset, size)
+    }
+
+    /// Handle a write of `size` bytes at `offset` of BAR `bar`.
+    fn write_bar(
+        &mut self,
+        _bar: u8,
+        offset: u64,
+        size: u8,
+        value: u64,
+    ) -> io::Result<Option<VmExit>> {
+        self.write(offset, size, value)
+    }
+}
+
+/// BAR a device decodes, a range of guest memory or of ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciBar {
+    /// Index of the BAR register, 6 for the expansion ROM.
+    pub index: u8,
+    /// Base address in guest memory or port space.
+    pub address: u64,
+    /// Size of the range in bytes.
+    pub size: u64,
+    /// Set for a port range, clear for a memory range.
+    pub io: bool,
 }
 
 impl<D: PciDevice> PciDevice for Shared<D> {
@@ -96,8 +125,22 @@ impl<D: PciDevice> PciDevice for Shared<D> {
         self.with(|device| device.write_config(offset, size, value))
     }
 
-    fn bar(&self) -> Option<(u64, u64)> {
-        self.with(|device| device.bar())
+    fn bars(&self) -> Vec<PciBar> {
+        self.with(|device| device.bars())
+    }
+
+    fn read_bar(&mut self, bar: u8, offset: u64, size: u8) -> u64 {
+        self.with(|device| device.read_bar(bar, offset, size))
+    }
+
+    fn write_bar(
+        &mut self,
+        bar: u8,
+        offset: u64,
+        size: u8,
+        value: u64,
+    ) -> io::Result<Option<VmExit>> {
+        self.with(|device| device.write_bar(bar, offset, size, value))
     }
 }
 
@@ -210,14 +253,19 @@ impl PciConfiguration {
         }
     }
 
-    /// Returns guest address and size of the BAR. `None` without a BAR,
-    /// or with `Memory Space Enable` clear.
-    pub fn bar(&self) -> Option<(u64, u64)> {
+    /// Returns the BAR for `PciDevice::bars`, none without a BAR or with
+    /// `Memory Space Enable` clear.
+    pub fn bars(&self) -> Vec<PciBar> {
         if self.bar_size == 0 || self.read(COMMAND as u64, 2) & COMMAND_MEMORY == 0 {
-            return None;
+            return Vec::new();
         }
         let at = self.read(BAR0 as u64, 4);
-        Some((u64::from(at), u64::from(self.bar_size)))
+        vec![PciBar {
+            index: 0,
+            address: u64::from(at),
+            size: u64::from(self.bar_size),
+            io: false,
+        }]
     }
 
     /// Returns the registers, for a capture.
@@ -341,10 +389,10 @@ pub struct PciBus {
     window: u64,
     /// Devices by device number, the host bridge first.
     devices: Vec<Box<dyn PciDevice>>,
-    /// `PciDevice::bar` of each device, read again after each write to its
+    /// `PciDevice::bars` of each device, read again after each write to its
     /// configuration space. A read or write of the window then asks no
     /// device but the one decoding it.
-    bars: Vec<Option<(u64, u64)>>,
+    bars: Vec<Vec<PciBar>>,
 }
 
 impl PciBus {
@@ -354,7 +402,7 @@ impl PciBus {
         PciBus {
             window,
             devices: vec![Box::new(PciRoot::new())],
-            bars: vec![None],
+            bars: vec![Vec::new()],
         }
     }
 
@@ -363,7 +411,7 @@ impl PciBus {
         if self.devices.len() == DEVICES {
             return Err(Error::BusFull);
         }
-        self.bars.push(device.bar());
+        self.bars.push(device.bars());
         self.devices.push(device);
         Ok(())
     }
@@ -393,19 +441,23 @@ impl PciBus {
         };
         found.write_config(register, size, value)?;
         // The write may have moved the BAR, or turned its decoding on or off.
-        self.bars[device] = found.bar();
+        self.bars[device] = found.bars();
         Ok(())
     }
 
-    /// Returns the device decoding guest address `addr` and the offset into
-    /// its BAR.
-    fn decoding(&mut self, addr: u64) -> Option<(&mut Box<dyn PciDevice>, u64)> {
-        for (device, bar) in self.bars.iter().enumerate() {
-            let Some((base, size)) = *bar else {
-                continue;
-            };
-            if addr >= base && addr - base < size {
-                return Some((&mut self.devices[device], addr - base));
+    /// Returns the device and memory BAR decoding guest address `addr`, and
+    /// the offset into the BAR.
+    fn decoding(&mut self, addr: u64, size: u8) -> Option<(&mut Box<dyn PciDevice>, u8, u64)> {
+        for (device, bars) in self.bars.iter().enumerate() {
+            for bar in bars {
+                if !bar.io
+                    && addr >= bar.address
+                    && (addr - bar.address)
+                        .checked_add(u64::from(size))
+                        .is_some_and(|end| end <= bar.size)
+                {
+                    return Some((&mut self.devices[device], bar.index, addr - bar.address));
+                }
             }
         }
         None
@@ -423,15 +475,15 @@ fn device_number(bus: u64, device: u64, function: u64) -> Option<usize> {
 
 impl Device for PciBus {
     fn read(&mut self, offset: u64, size: u8) -> u64 {
-        match self.decoding(self.window + offset) {
-            Some((device, offset)) => device.read(offset, size),
+        match self.decoding(self.window + offset, size) {
+            Some((device, bar, offset)) => device.read_bar(bar, offset, size),
             None => floating(size),
         }
     }
 
     fn write(&mut self, offset: u64, size: u8, value: u64) -> io::Result<Option<VmExit>> {
-        match self.decoding(self.window + offset) {
-            Some((device, offset)) => device.write(offset, size, value),
+        match self.decoding(self.window + offset, size) {
+            Some((device, bar, offset)) => device.write_bar(bar, offset, size, value),
             None => Ok(None),
         }
     }
@@ -469,7 +521,7 @@ impl Device for PciBus {
             }
         }
         for (bar, device) in self.bars.iter_mut().zip(&self.devices) {
-            *bar = device.bar();
+            *bar = device.bars();
         }
         Ok(())
     }
@@ -693,8 +745,8 @@ mod tests {
             Ok(())
         }
 
-        fn bar(&self) -> Option<(u64, u64)> {
-            self.configuration.bar()
+        fn bars(&self) -> Vec<PciBar> {
+            self.configuration.bars()
         }
     }
 
@@ -732,10 +784,18 @@ mod tests {
     fn test_bar_decoded_once_memory_space_enabled() {
         let mut card = Card::new();
         card.write_config(BAR0 as u64, 4, 0xc001_0000).expect("BAR");
-        assert_eq!(card.bar(), None, "BAR decoded with memory space off");
+        assert!(card.bars().is_empty(), "BAR decoded with memory space off");
         card.write_config(COMMAND as u64, 2, COMMAND_MEMORY)
             .expect("command");
-        assert_eq!(card.bar(), Some((0xc001_0000, u64::from(BAR_SIZE))));
+        assert_eq!(
+            card.bars(),
+            [PciBar {
+                index: 0,
+                address: 0xc001_0000,
+                size: u64::from(BAR_SIZE),
+                io: false,
+            }]
+        );
     }
 
     #[test]
@@ -961,5 +1021,61 @@ mod tests {
             bus.add_device(Box::new(Card::new())),
             Err(Error::BusFull)
         ));
+    }
+
+    #[test]
+    fn test_bar_index_reaches_device() {
+        // Each BAR of a device is reached with its own index, and the
+        // memory window of the bus decodes no BAR of ports.
+        struct Multi;
+        impl Device for Multi {
+            fn read(&mut self, _: u64, _: u8) -> u64 {
+                panic!("BAR index lost")
+            }
+            fn write(&mut self, _: u64, _: u8, _: u64) -> io::Result<Option<VmExit>> {
+                panic!("BAR index lost")
+            }
+        }
+        impl PciDevice for Multi {
+            fn read_config(&mut self, _: u64, _: u8) -> u32 {
+                0
+            }
+            fn write_config(&mut self, _: u64, _: u8, _: u32) -> io::Result<()> {
+                Ok(())
+            }
+            fn bars(&self) -> Vec<PciBar> {
+                vec![
+                    PciBar {
+                        index: 1,
+                        address: WINDOW,
+                        size: 0x1000,
+                        io: false,
+                    },
+                    PciBar {
+                        index: 3,
+                        address: WINDOW + 0x1000,
+                        size: 0x100,
+                        io: false,
+                    },
+                    PciBar {
+                        index: 5,
+                        address: WINDOW + 0x2000,
+                        size: 0x100,
+                        io: true,
+                    },
+                ]
+            }
+            fn read_bar(&mut self, bar: u8, offset: u64, _: u8) -> u64 {
+                u64::from(bar) * 256 + offset
+            }
+        }
+        let mut pci = PciBus::new(WINDOW);
+        pci.add_device(Box::new(Multi)).unwrap();
+        assert_eq!(pci.read(0x10, 4), 0x110);
+        assert_eq!(pci.read(0x1010, 4), 0x310);
+        // A read running past the end of a BAR floats, as does one of the
+        // BAR of ports.
+        assert_eq!(pci.read(0x10fe, 4), 0xffff_ffff);
+        assert_eq!(pci.read(0x2010, 4), 0xffff_ffff);
     }
 }
