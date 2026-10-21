@@ -88,6 +88,9 @@
 - \[[#35](https://github.com/lingcage/lingcage/pull/35)\] Add guest physical address limit:
   `Config::max_phys_bits` and `--max-phys-bits` narrow the physical address width CPUID reports to
   an x86_64 guest, and RAM above it is refused. `machine::Error` takes `PhysicalAddressWidth`.
+- \[[#37](https://github.com/lingcage/lingcage/pull/37)\] Add multiple BARs per PCI device:
+  `PciDevice::bars` names each memory or port BAR a function decodes in place of `PciDevice::bar`,
+  and `read_bar` and `write_bar` take the BAR index, breaking the 0.2.0 API.
 
 ### Changed
 
