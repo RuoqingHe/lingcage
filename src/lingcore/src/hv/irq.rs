@@ -21,7 +21,7 @@ pub trait IrqSender: Send + Sync {
 pub trait MsiSender: Send + Sync {
     /// eventfd type returned by the backend from `create_irqfd`.
     #[cfg(target_os = "linux")]
-    type IrqFd: IrqFd;
+    type IrqFd: IrqFd + 'static;
 
     /// Inject an MSI from the calling thread.
     fn send(&self, addr: u64, data: u32) -> Result<()>;
