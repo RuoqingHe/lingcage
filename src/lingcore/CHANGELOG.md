@@ -121,6 +121,8 @@
   PM1 block is refused on restore.
 - \[[#32](https://github.com/lingcage/lingcage/pull/32)\] `Disk`, `Share`, `Network` and `Channel`
   take `transport`, a `Transport` choosing `Auto`, `Mmio` or `Pci`, breaking the 0.2.0 API.
+- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `MsiSender::IrqFd` is `'static`, breaking
+  the 0.2.0 API.
 
 ### Fixed
 
