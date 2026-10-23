@@ -7,6 +7,8 @@
 //! and the guest places its BARs in the memory window of the bus.
 
 pub mod msix;
+#[cfg(all(feature = "vfio", target_os = "linux", target_arch = "x86_64"))]
+pub mod vfio;
 
 use std::io;
 

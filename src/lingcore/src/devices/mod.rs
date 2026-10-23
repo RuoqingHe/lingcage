@@ -25,6 +25,9 @@ pub mod virtio;
 /// Errors thrown while placing a device on the bus.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Device state cannot be captured by this implementation.
+    #[error("unsupported device operation: {0}")]
+    Unsupported(&'static str),
     /// Range is empty or runs past the end of address space.
     #[error("no device can be placed in range at {base:#x}")]
     BadRange {

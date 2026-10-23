@@ -47,6 +47,13 @@ pub trait Vm: Send + Sync {
     /// Create an MSI sender.
     fn create_msi_sender(&self) -> Result<Self::MsiSender>;
 
+    /// Create the hypervisor's VFIO device to track assigned IOMMU
+    /// groups and their DMA coherency for this VM.
+    #[cfg(all(feature = "vfio", target_os = "linux", target_arch = "x86_64"))]
+    fn create_vfio_device(&self) -> Result<crate::hv::os::linux::vfio::Vfio> {
+        Err(Error::Unsupported("VFIO device assignment"))
+    }
+
     /// Create a registry of kernel-side ioeventfds.
     #[cfg(target_os = "linux")]
     fn create_ioeventfd_registry(&self) -> Result<Self::IoeventFdRegistry>;

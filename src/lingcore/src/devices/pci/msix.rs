@@ -160,7 +160,7 @@ impl Msix {
 }
 
 /// Returns a table with each vector masked.
-fn new_table(vectors: usize) -> Vec<u8> {
+pub(in crate::devices::pci) fn new_table(vectors: usize) -> Vec<u8> {
     let mut table = vec![0; vectors * ENTRY];
     for vector in table.as_chunks_mut::<ENTRY>().0 {
         vector[ENTRY_CONTROL] = 1;
@@ -169,7 +169,7 @@ fn new_table(vectors: usize) -> Vec<u8> {
 }
 
 /// Returns the address and data of the message of table `entry`.
-fn message(entry: &[u8; ENTRY]) -> (u64, u32) {
+pub(in crate::devices::pci) fn message(entry: &[u8; ENTRY]) -> (u64, u32) {
     (
         u64::from_le_bytes(entry[0..8].try_into().expect("eight bytes")),
         u32::from_le_bytes(entry[8..12].try_into().expect("four bytes")),
@@ -177,13 +177,13 @@ fn message(entry: &[u8; ENTRY]) -> (u64, u32) {
 }
 
 /// Returns whether table `entry` masks its vector.
-fn masked(entry: &[u8; ENTRY]) -> bool {
+pub(in crate::devices::pci) fn masked(entry: &[u8; ENTRY]) -> bool {
     entry[ENTRY_CONTROL] & 1 != 0
 }
 
 /// Write `size` bytes of `value` at `offset` of `table`, keeping the
 /// reserved bits of `Vector Control`.
-fn write_table(table: &mut [u8], offset: u64, size: u8, value: u64) {
+pub(in crate::devices::pci) fn write_table(table: &mut [u8], offset: u64, size: u8, value: u64) {
     for index in 0..u64::from(size.min(8)) {
         let Some(at) = offset
             .checked_add(index)
@@ -206,7 +206,7 @@ fn write_table(table: &mut [u8], offset: u64, size: u8, value: u64) {
 
 /// Returns a read of `size` bytes at `offset` of `bytes`, zero for the
 /// bytes past its end.
-fn read_bytes(bytes: &[u8], offset: u64, size: u8) -> u64 {
+pub(in crate::devices::pci) fn read_bytes(bytes: &[u8], offset: u64, size: u8) -> u64 {
     let mut value = 0u64;
     for index in 0..u64::from(size.min(8)) {
         let Some(byte) = offset

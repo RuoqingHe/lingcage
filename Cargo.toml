@@ -38,6 +38,10 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
   "std",
 ] }
 thiserror = "2.0.18"
+vfio-bindings = "0.6.3"
+vfio-ioctls = { version = "0.9.1", default-features = false, features = [
+  "kvm",
+] }
 vm-fdt = "0.3.0"
 vm-memory = { version = "0.18.0", features = [
   "backend-bitmap",

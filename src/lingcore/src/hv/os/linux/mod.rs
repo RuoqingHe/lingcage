@@ -7,4 +7,6 @@
 
 pub mod ioeventfd;
 pub mod irqfd;
+#[cfg(all(feature = "vfio", target_arch = "x86_64"))]
+pub mod vfio;
 pub mod waiting;
