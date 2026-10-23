@@ -117,6 +117,21 @@ impl KvmVm {
 }
 
 impl Vm for KvmVm {
+    #[cfg(all(feature = "vfio", target_arch = "x86_64"))]
+    fn create_vfio_device(&self) -> Result<crate::hv::os::linux::vfio::Vfio> {
+        let mut device = kvm_bindings::kvm_create_device {
+            type_: kvm_bindings::kvm_device_type_KVM_DEV_TYPE_VFIO,
+            ..Default::default()
+        };
+        let fd = self
+            .fd
+            .create_device(&mut device)
+            .map_err(kvm_err("KVM_CREATE_DEVICE(VFIO)"))?;
+        Ok(crate::hv::os::linux::vfio::Vfio(
+            vfio_ioctls::VfioDeviceFd::new_from_kvm(fd),
+        ))
+    }
+
     type Vcpu = KvmVcpu;
     type Memory = KvmMemory;
     type IrqSender = KvmIrqSender;
@@ -348,6 +363,14 @@ mod tests {
         let one = hv.create_vm().expect("first guest");
         let two = hv.create_vm().expect("second guest");
         assert_ne!(one.fd.as_raw_fd(), two.fd.as_raw_fd());
+    }
+
+    #[cfg(all(feature = "vfio", target_arch = "x86_64"))]
+    #[test]
+    fn test_create_vfio_device() {
+        let hv = KvmHv::new().expect("KVM");
+        let vm = hv.create_vm().expect("VM");
+        vm.create_vfio_device().expect("KVM VFIO group tracking");
     }
 
     #[cfg(target_arch = "x86_64")]

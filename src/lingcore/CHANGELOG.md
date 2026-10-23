@@ -91,6 +91,11 @@
 - \[[#37](https://github.com/lingcage/lingcage/pull/37)\] Add multiple BARs per PCI device:
   `PciDevice::bars` names each memory or port BAR a function decodes in place of `PciDevice::bar`,
   and `read_bar` and `write_bar` take the BAR index, breaking the 0.2.0 API.
+- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] Add VFIO device:
+  `devices::pci::vfio::VfioPci` puts a host PCI function bound to vfio-pci on a PCI bus, with its
+  configuration space, BARs and MSI-X interrupts, and `DmaDomain` maps guest RAM once for the DMA of
+  all of them. `Vm::create_vfio_device` creates the device of KVM which tracks their groups. The
+  `vfio` feature carries them, and `devices::Error` takes `Unsupported`.
 
 ### Changed
 
