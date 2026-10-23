@@ -4,7 +4,7 @@
 
 //! PCI bus of a guest booted through firmware. The configuration space of
 //! a device is reached through the port pair at `0xcf8` or the ECAM window,
-//! and the guest places its BARs in the memory window of the bus.
+//! and the guest places its BARs in the windows of the bus.
 
 pub mod msix;
 #[cfg(all(feature = "vfio", target_os = "linux", target_arch = "x86_64"))]
@@ -447,12 +447,17 @@ impl PciBus {
         Ok(())
     }
 
-    /// Returns the device and memory BAR decoding guest address `addr`, and
-    /// the offset into the BAR.
-    fn decoding(&mut self, addr: u64, size: u8) -> Option<(&mut Box<dyn PciDevice>, u8, u64)> {
+    /// Returns the device and BAR of space `io` decoding guest address `addr`,
+    /// and the offset into the BAR.
+    fn decoding(
+        &mut self,
+        addr: u64,
+        size: u8,
+        io: bool,
+    ) -> Option<(&mut Box<dyn PciDevice>, u8, u64)> {
         for (device, bars) in self.bars.iter().enumerate() {
             for bar in bars {
-                if !bar.io
+                if bar.io == io
                     && addr >= bar.address
                     && (addr - bar.address)
                         .checked_add(u64::from(size))
@@ -463,6 +468,53 @@ impl PciBus {
             }
         }
         None
+    }
+
+    fn read_address(&mut self, address: u64, size: u8, io: bool) -> u64 {
+        match self.decoding(address, size, io) {
+            Some((device, bar, offset)) => device.read_bar(bar, offset, size),
+            None => floating(size),
+        }
+    }
+
+    fn write_address(
+        &mut self,
+        address: u64,
+        size: u8,
+        value: u64,
+        io: bool,
+    ) -> io::Result<Option<VmExit>> {
+        match self.decoding(address, size, io) {
+            Some((device, bar, offset)) => device.write_bar(bar, offset, size, value),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Another window of memory or of ports of a PCI bus. It decodes
+/// addresses, and it is not a function on the bus.
+pub struct PciWindow {
+    bus: Shared<PciBus>,
+    base: u64,
+    io: bool,
+}
+
+impl PciWindow {
+    /// Create an address window of `bus` at `base`.
+    pub fn new(bus: Shared<PciBus>, base: u64, io: bool) -> Self {
+        Self { bus, base, io }
+    }
+}
+
+impl Device for PciWindow {
+    fn read(&mut self, offset: u64, size: u8) -> u64 {
+        self.bus
+            .with(|bus| bus.read_address(self.base + offset, size, self.io))
+    }
+
+    fn write(&mut self, offset: u64, size: u8, value: u64) -> io::Result<Option<VmExit>> {
+        self.bus
+            .with(|bus| bus.write_address(self.base + offset, size, value, self.io))
     }
 }
 
@@ -477,17 +529,11 @@ fn device_number(bus: u64, device: u64, function: u64) -> Option<usize> {
 
 impl Device for PciBus {
     fn read(&mut self, offset: u64, size: u8) -> u64 {
-        match self.decoding(self.window + offset, size) {
-            Some((device, bar, offset)) => device.read_bar(bar, offset, size),
-            None => floating(size),
-        }
+        self.read_address(self.window + offset, size, false)
     }
 
     fn write(&mut self, offset: u64, size: u8, value: u64) -> io::Result<Option<VmExit>> {
-        match self.decoding(self.window + offset, size) {
-            Some((device, bar, offset)) => device.write_bar(bar, offset, size, value),
-            None => Ok(None),
-        }
+        self.write_address(self.window + offset, size, value, false)
     }
 
     fn capture(&self) -> Result<Option<Blob>> {
@@ -1023,6 +1069,58 @@ mod tests {
             bus.add_device(Box::new(Card::new())),
             Err(Error::BusFull)
         ));
+    }
+
+    #[test]
+    fn test_multiple_bars_route_memory_and_io() {
+        // Each window keeps the BAR index and the address space.
+        struct Multi;
+        impl Device for Multi {
+            fn read(&mut self, _: u64, _: u8) -> u64 {
+                panic!("BAR index lost")
+            }
+            fn write(&mut self, _: u64, _: u8, _: u64) -> io::Result<Option<VmExit>> {
+                panic!("BAR index lost")
+            }
+        }
+        impl PciDevice for Multi {
+            fn read_config(&mut self, _: u64, _: u8) -> u32 {
+                0
+            }
+            fn write_config(&mut self, _: u64, _: u8, _: u32) -> io::Result<()> {
+                Ok(())
+            }
+            fn bars(&self) -> Vec<PciBar> {
+                vec![
+                    PciBar {
+                        index: 1,
+                        address: 64 << 30,
+                        size: 32 << 30,
+                        io: false,
+                    },
+                    PciBar {
+                        index: 5,
+                        address: 0xc000,
+                        size: 128,
+                        io: true,
+                    },
+                ]
+            }
+            fn read_bar(&mut self, bar: u8, offset: u64, _: u8) -> u64 {
+                u64::from(bar) * 256 + offset
+            }
+        }
+        let mut pci = PciBus::new(WINDOW);
+        pci.add_device(Box::new(Multi)).unwrap();
+        let pci = Shared::new(pci);
+        let mut high = PciWindow::new(pci.clone(), 64 << 30, false);
+        let mut ports = PciWindow::new(pci.clone(), 0xc000, true);
+        let mut wrong = PciWindow::new(pci, 0xc000, false);
+        assert_eq!(high.read(16, 4), 0x110);
+        assert_eq!(ports.read(16, 4), 0x510);
+        assert_eq!(wrong.read(16, 4), 0xffff_ffff);
+        assert_eq!(ports.read(127, 4), 0xffff_ffff);
+        assert_eq!(high.read((32 << 30) - 1, 4), 0xffff_ffff);
     }
 
     #[test]

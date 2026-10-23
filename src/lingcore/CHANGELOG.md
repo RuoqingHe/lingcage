@@ -96,6 +96,8 @@
   configuration space, BARs and MSI-X interrupts, and `DmaDomain` maps guest RAM once for the DMA of
   all of them. `Vm::create_vfio_device` creates the device of KVM which tracks their groups. The
   `vfio` feature carries them, and `devices::Error` takes `Unsupported`.
+- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] Add windows to PCI bus: `PciWindow`
+  decodes another window of a PCI bus, of memory or of ports.
 
 ### Changed
 
