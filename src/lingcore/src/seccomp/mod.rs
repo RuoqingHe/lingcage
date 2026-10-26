@@ -52,7 +52,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Thread {
     /// Runs a vCPU and writes the console. Console sink which needs more
     /// than `write` needs a wider list.
-    Vcpu,
+    Vcpu {
+        /// Set if the guest has host PCI functions through VFIO, the thread
+        /// then reaches their configuration space, BARs and interrupts.
+        vfio: bool,
+    },
     /// Waits on an ioeventfd, serves the rings and raises the line of the
     /// device.
     Device {
@@ -139,11 +143,39 @@ const KVM_IRQ_LINE: u64 = 0x4008_ae61;
 #[cfg(target_arch = "x86_64")]
 const KVM_SIGNAL_MSI: u64 = 0x4020_aea5;
 
+/// `KVM_SET_GSI_ROUTING` is `_IOW(KVMIO, 0x6a, struct kvm_irq_routing)`,
+/// eight bytes, from `include/uapi/linux/kvm.h`. A vCPU thread routes an
+/// MSI-X vector of a host PCI function the guest programs.
+const KVM_SET_GSI_ROUTING: u64 = 0x4008_ae6a;
+
+/// `KVM_IRQFD` is `_IOW(KVMIO, 0x76, struct kvm_irqfd)`, 32 bytes, from
+/// `include/uapi/linux/kvm.h`. A vCPU thread ties that vector to its
+/// eventfd.
+const KVM_IRQFD: u64 = 0x4020_ae76;
+
+/// `KVM_SET_DEVICE_ATTR` is `_IOW(KVMIO, 0xe1, struct kvm_device_attr)`,
+/// 24 bytes, from `include/uapi/linux/kvm.h`. A vCPU thread dropping the
+/// last owner of a host PCI function takes its group off the KVM device.
+const KVM_SET_DEVICE_ATTR: u64 = 0x4018_aee1;
+
+/// `VFIO_DEVICE_SET_IRQS` is `_IO(VFIO_TYPE, VFIO_BASE + 10)`, with
+/// `VFIO_TYPE` ';' and `VFIO_BASE` 100, from `include/uapi/linux/vfio.h`.
+/// A vCPU thread hands the eventfds of the vectors to the function.
+const VFIO_DEVICE_SET_IRQS: u64 = 0x3b6e;
+
+/// `VFIO_GROUP_UNSET_CONTAINER` is `_IO(VFIO_TYPE, VFIO_BASE + 5)`, from
+/// `include/uapi/linux/vfio.h`. Taken by the last owner of a function.
+const VFIO_GROUP_UNSET_CONTAINER: u64 = 0x3b69;
+
+/// `VFIO_IOMMU_UNMAP_DMA` is `_IO(VFIO_TYPE, VFIO_BASE + 14)`, from
+/// `include/uapi/linux/vfio.h`. Taken by the last owner of a function.
+const VFIO_IOMMU_UNMAP_DMA: u64 = 0x3b72;
+
 impl Thread {
     /// Returns the name of this thread in a `SIGSYS` report.
     fn tag(self) -> &'static str {
         match self {
-            Thread::Vcpu => "vcpu",
+            Thread::Vcpu { .. } => "vcpu",
             Thread::Device { .. } => "device",
         }
     }
@@ -177,18 +209,49 @@ impl Thread {
             // `ioctl` for `KVM_RUN`, and on riscv64 for `KVM_IRQ_LINE` which
             // raises the line of the console. The thread there also draws the
             // `seed` CSR of the guest from `getrandom`.
-            Thread::Vcpu => Ok(BTreeMap::from([
-                (
-                    libc::SYS_ioctl,
-                    vec![
-                        request(KVM_RUN)?,
-                        #[cfg(target_arch = "riscv64")]
-                        request(KVM_IRQ_LINE)?,
-                    ],
-                ),
-                #[cfg(target_arch = "riscv64")]
-                (libc::SYS_getrandom, Vec::new()),
-            ])),
+            Thread::Vcpu { vfio } => {
+                let mut list = BTreeMap::from([
+                    (
+                        libc::SYS_ioctl,
+                        vec![
+                            request(KVM_RUN)?,
+                            #[cfg(target_arch = "riscv64")]
+                            request(KVM_IRQ_LINE)?,
+                        ],
+                    ),
+                    #[cfg(target_arch = "riscv64")]
+                    (libc::SYS_getrandom, Vec::new()),
+                ]);
+                // Configuration space and BARs of a host PCI function are
+                // read and written at offsets of its descriptor, and a read of
+                // the pending bits polls the eventfd of a vector. The thread
+                // dropping the last owner of the function closes it, so
+                // teardown is listed too. Opening a function and mapping RAM
+                // for its DMA are not.
+                if vfio {
+                    for call in [
+                        libc::SYS_close,
+                        libc::SYS_pread64,
+                        libc::SYS_pwrite64,
+                        SYS_POLL,
+                    ] {
+                        list.insert(call, Vec::new());
+                    }
+                    let mut requests = Vec::new();
+                    for wanted in [
+                        KVM_SET_GSI_ROUTING,
+                        KVM_IRQFD,
+                        KVM_SET_DEVICE_ATTR,
+                        VFIO_DEVICE_SET_IRQS,
+                        VFIO_GROUP_UNSET_CONTAINER,
+                        VFIO_IOMMU_UNMAP_DMA,
+                    ] {
+                        requests.push(request(wanted)?);
+                    }
+                    list.entry(libc::SYS_ioctl).or_default().extend(requests);
+                }
+                Ok(list)
+            }
             // The ioeventfd is polled and read, the disk is sought, read,
             // written and flushed, the channel accepts incoming connections and
             // opens, connects, sends on, receives on, shuts and closes a host
@@ -340,6 +403,66 @@ mod tests {
     /// distinguished from a call which the kernel ran and failed (`EBADF`).
     type Answer = (libc::c_long, i32);
 
+    #[test]
+    fn test_vcpu_with_vfio_reaches_functions() {
+        // Each call on descriptor -1: one allowed fails with `EBADF`, one
+        // refused with `ENOSYS`. `poll` of one descriptor at address 0
+        // fails with `EFAULT` before it waits, also as `ppoll`.
+        fn answers(thread: Thread) -> Vec<i64> {
+            under(thread, || {
+                // Value of a call, or its errno negated, read before the
+                // next call sets it.
+                let answer = |value: libc::c_long| match value {
+                    -1 => -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap()),
+                    value => value,
+                };
+                let mut answers = Vec::new();
+                // `VFIO_IOMMU_MAP_DMA`, `VFIO_DEVICE_RESET` and
+                // `KVM_CREATE_VM` stay refused.
+                for request in [
+                    KVM_SET_GSI_ROUTING,
+                    KVM_IRQFD,
+                    KVM_SET_DEVICE_ATTR,
+                    VFIO_DEVICE_SET_IRQS,
+                    VFIO_GROUP_UNSET_CONTAINER,
+                    VFIO_IOMMU_UNMAP_DMA,
+                    0x3b71,
+                    0x3b6f,
+                    0xae01,
+                ] {
+                    // SAFETY: descriptor -1 is refused before the argument
+                    // is read.
+                    answers.push(answer(unsafe {
+                        libc::syscall(libc::SYS_ioctl, -1, request, 0)
+                    }));
+                }
+                for call in [libc::SYS_close, libc::SYS_pread64, libc::SYS_pwrite64] {
+                    // SAFETY: descriptor -1 is refused before the buffer is
+                    // read or written.
+                    answers.push(answer(unsafe { libc::syscall(call, -1, 0, 0, 0) }));
+                }
+                // SAFETY: address 0 is refused before any memory is read.
+                answers.push(answer(unsafe { libc::syscall(SYS_POLL, 0, 1, 0, 0) }));
+                answers
+            })
+        }
+
+        let bad = -i64::from(libc::EBADF);
+        let fault = -i64::from(libc::EFAULT);
+        let refused = -i64::from(libc::ENOSYS);
+        assert_eq!(
+            answers(Thread::Vcpu { vfio: true }),
+            [
+                bad, bad, bad, bad, bad, bad, refused, refused, refused, bad, bad, bad, fault
+            ]
+        );
+        assert_eq!(
+            answers(Thread::Vcpu { vfio: false }),
+            [refused; 13],
+            "a vCPU thread of a guest without functions reaches them"
+        );
+    }
+
     /// Run `work` on a new thread under the allowlist of `thread` with
     /// `Refusal::Errno` and return its result. No assert runs inside, since
     /// a panic under the allowlist would need syscalls it refuses.
@@ -367,7 +490,7 @@ mod tests {
     #[test]
     fn test_extras_disjoint_from_common() {
         for thread in [
-            Thread::Vcpu,
+            Thread::Vcpu { vfio: false },
             Thread::Device {
                 user_net: false,
                 fs: false,
@@ -388,7 +511,7 @@ mod tests {
 
     #[test]
     fn test_refuse_syscall_off_list() {
-        let (allowed, refused, left) = under(Thread::Vcpu, || {
+        let (allowed, refused, left) = under(Thread::Vcpu { vfio: false }, || {
             // SAFETY: zero-length write to stderr from a valid pointer.
             let allowed = unsafe { libc::write(2, [].as_ptr(), 0) };
             // SAFETY: `socket` takes no pointer, it returns a descriptor or -1.
@@ -405,7 +528,7 @@ mod tests {
         // vCPU thread keeps `ioctl` for `KVM_RUN` only, `TIOCGWINSZ` on
         // the same syscall is refused by the argument condition. Both name
         // a closed descriptor, so `EBADF` shows the kernel ran the call.
-        let (entering, terminal): (Answer, Answer) = under(Thread::Vcpu, || {
+        let (entering, terminal): (Answer, Answer) = under(Thread::Vcpu { vfio: false }, || {
             // SAFETY: -1 is not an open descriptor, the kernel fails the call
             // before reading the third argument.
             let entering = unsafe { libc::ioctl(-1, KVM_RUN as _, 0) };
@@ -441,7 +564,7 @@ mod tests {
         let (mut reading, writing) = UnixStream::pair().expect("socket pair");
         let file = std::fs::File::from(std::os::fd::OwnedFd::from(writing));
         let logger = Logger::new("test", log::LevelFilter::Debug, Some(file));
-        let logger = under(Thread::Vcpu, move || {
+        let logger = under(Thread::Vcpu { vfio: false }, move || {
             logger.log(
                 &log::Record::builder()
                     .args(format_args!("confined hello"))
@@ -501,7 +624,7 @@ mod tests {
             (-1, libc::EBADF),
             "KVM_SIGNAL_MSI did not reach the kernel"
         );
-        let vcpu: Answer = under(Thread::Vcpu, send);
+        let vcpu: Answer = under(Thread::Vcpu { vfio: false }, send);
         assert_eq!(
             vcpu,
             (-1, libc::ENOSYS),
@@ -566,7 +689,7 @@ mod tests {
             ((-1, libc::EBADF), (-1, libc::EBADF))
         );
         assert_eq!(
-            under(Thread::Vcpu, probing),
+            under(Thread::Vcpu { vfio: false }, probing),
             ((-1, libc::ENOSYS), (-1, libc::ENOSYS))
         );
     }
@@ -580,7 +703,8 @@ mod tests {
 
         // Allowlist is assembled here instead of in the child. Building one
         // allocates, which the child of a fork cannot do.
-        let filter = Filter::new(Thread::Vcpu, Refusal::Trap).expect("assemble allowlist");
+        let filter =
+            Filter::new(Thread::Vcpu { vfio: false }, Refusal::Trap).expect("assemble allowlist");
         let ended = ended_in_a_child(|| {
             filter.confine().expect("install allowlist");
             // SAFETY: `socket` takes no pointer. Under `Refusal::Trap` the

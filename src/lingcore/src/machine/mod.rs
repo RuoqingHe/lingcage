@@ -142,6 +142,12 @@ pub enum Error {
     /// the guest, or the hypervisor reports no width to limit.
     #[error("invalid physical address width: {0}")]
     PhysicalAddressWidth(&'static str),
+    /// Failed to open or set up a host PCI function named in `Config::vfio`.
+    #[error("failed to attach VFIO device")]
+    Vfio(#[source] std::io::Error),
+    /// `Config::vfio` names functions the guest can not take.
+    #[error("invalid VFIO configuration: {0}")]
+    VfioConfig(&'static str),
     /// Failed to open or read the entropy source file.
     #[error("failed to open entropy source")]
     Entropy(#[source] std::io::Error),
@@ -531,6 +537,10 @@ pub struct Config {
     pub confine: Option<Refusal>,
     /// Balloon device, host reuses pages reported free by the guest.
     pub balloon: bool,
+    /// Host PCI functions handed to an x86_64 guest through VFIO, sysfs
+    /// paths in the order of their slots on the bus. The host binds each
+    /// to vfio-pci first.
+    pub vfio: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -550,8 +560,48 @@ impl Default for Config {
             network: None,
             confine: None,
             balloon: false,
+            vfio: Vec::new(),
         }
     }
+}
+
+/// Refuse host PCI functions in `config` not supported by the guest. A
+/// `restored` guest takes none, since their state is not captured.
+fn validate_vfio(config: &Config, restored: bool) -> Result<()> {
+    if config.vfio.is_empty() {
+        return Ok(());
+    }
+    if !cfg!(all(
+        feature = "vfio",
+        target_arch = "x86_64",
+        target_os = "linux"
+    )) {
+        return Err(Error::VfioConfig(
+            "requires the vfio feature on x86_64 Linux",
+        ));
+    }
+    if restored {
+        return Err(Error::VfioConfig("a restored guest takes no VFIO device"));
+    }
+    if !matches!(config.payload, Payload::Firmware { .. }) {
+        return Err(Error::VfioConfig("requires firmware boot"));
+    }
+    if config.pci == Switch::Off {
+        return Err(Error::VfioConfig("requires the PCI bus"));
+    }
+    if config.balloon {
+        return Err(Error::VfioConfig(
+            "ballooning is incompatible with pinned DMA memory",
+        ));
+    }
+    let mut paths = std::collections::HashSet::new();
+    for path in &config.vfio {
+        let path = std::fs::canonicalize(path).map_err(Error::Vfio)?;
+        if !paths.insert(path) {
+            return Err(Error::VfioConfig("duplicate PCI device"));
+        }
+    }
+    Ok(())
 }
 
 /// Returns the number of virtio devices, the entropy source, plus the
@@ -698,7 +748,8 @@ pub enum State {
     /// Each vCPU running on its own thread.
     Running,
     /// Each vCPU thread parked outside `run` and each device thread between
-    /// kicks, so that registers, RAM and devices can be read.
+    /// kicks, so that registers, RAM and devices can be read. A host PCI
+    /// function of `Config::vfio` goes on writing RAM.
     Paused,
     /// Threads joined and exit reason read.
     Shutdown,
@@ -943,6 +994,9 @@ pub struct Machine<H: Hypervisor> {
     /// Moment the assembly began, log lines of the phases count from it.
     assembled: Instant,
     state: State,
+    /// Set if the guest has host PCI functions accessed by its vCPU threads,
+    /// reach.
+    has_vfio: bool,
 }
 
 impl<H: Hypervisor> Machine<H> {
@@ -958,6 +1012,7 @@ impl<H: Hypervisor> Machine<H> {
         // `Arc<dyn IoeventFd>`.
         <<H::Vm as Vm>::IoeventFdRegistry as IoeventFdRegistry>::IoeventFd: 'static,
     {
+        validate_vfio(config, false)?;
         let ram = GuestRam::new(&layout(config.memory))?;
         Machine::assemble(hv, config, console, ram, Entry::Boot)
     }
@@ -972,6 +1027,7 @@ impl<H: Hypervisor> Machine<H> {
         <H::Vm as Vm>::IrqSender: 'static,
         <<H::Vm as Vm>::IoeventFdRegistry as IoeventFdRegistry>::IoeventFd: 'static,
     {
+        validate_vfio(config, true)?;
         let ram = GuestRam::cloned_from(&layout(config.memory), template)?;
         Machine::assemble(hv, config, console, ram, Entry::Restored)
     }
@@ -985,6 +1041,12 @@ impl<H: Hypervisor> Machine<H> {
         <H::Vm as Vm>::IrqSender: 'static,
         <<H::Vm as Vm>::IoeventFdRegistry as IoeventFdRegistry>::IoeventFd: 'static,
     {
+        // The 64-bit window for host PCI functions ends at the width of the
+        // guest, so a missing width is the width of the host.
+        #[cfg(target_arch = "x86_64")]
+        let resolved = resolve_address_width(hv, config)?;
+        #[cfg(target_arch = "x86_64")]
+        let config = &resolved;
         if config.vcpus == 0 {
             return Err(Error::NoVcpus);
         }
@@ -1033,7 +1095,7 @@ impl<H: Hypervisor> Machine<H> {
         // KVM logs the pages the guest writes, so a capture writes those
         // and skips the rest.
         let logged = MemMapOption {
-            log_dirty: true,
+            log_dirty: config.vfio.is_empty(),
             ..MemMapOption::default()
         };
         for region in ram.regions() {
@@ -1202,6 +1264,22 @@ impl<H: Hypervisor> Machine<H> {
             since(assembled)
         );
 
+        #[cfg(all(feature = "vfio", target_arch = "x86_64"))]
+        if !config.vfio.is_empty() {
+            use crate::devices::pci::vfio::{DmaDomain, VfioPci};
+            let domain =
+                DmaDomain::new(vm.create_vfio_device()?, ram.clone()).map_err(Error::Vfio)?;
+            let pci = pci
+                .as_ref()
+                .ok_or(Error::VfioConfig("requires a PCI bus"))?;
+            for path in &config.vfio {
+                let device = VfioPci::new(path, domain.clone(), vm.create_msi_sender()?)
+                    .map_err(Error::Vfio)?;
+                pci.with(|pci| pci.add_device(Box::new(device)))?;
+            }
+            domain.map_ram().map_err(Error::Vfio)?;
+        }
+
         // The description names the devices on the bus with their lines, so
         // command line carries no `virtio_mmio.device=` fragments, and vCPU 0
         // is entered at the kernel.
@@ -1244,6 +1322,7 @@ impl<H: Hypervisor> Machine<H> {
             ),
             assembled,
             state: State::Created,
+            has_vfio: !config.vfio.is_empty(),
         })
     }
 
@@ -1313,7 +1392,8 @@ impl<H: Hypervisor> Machine<H> {
     /// Write guest RAM to `out`, region by region in layout order and
     /// without header. `BadTransition` unless the guest is `Paused`. Zero
     /// chunks are skipped by seeking, the image reads the same as a dense
-    /// one.
+    /// one. A host PCI function of `Config::vfio` may write RAM while it is
+    /// read.
     pub fn write_memory(&self, out: &mut File) -> Result<()> {
         if self.state != State::Paused {
             return Err(Error::BadTransition {
@@ -1487,7 +1567,9 @@ impl<H: Hypervisor> Machine<H> {
     {
         self.state.valid_transition(State::Running)?;
         let confine = |thread| self.confine.map(|how| Filter::new(thread, how)).transpose();
-        let driving = confine(Thread::Vcpu)?;
+        let driving = confine(Thread::Vcpu {
+            vfio: self.has_vfio,
+        })?;
         // Device thread with the stack opens host sockets and one with a
         // shared directory reaches the filesystem, each adds calls to its
         // list.
@@ -1902,6 +1984,65 @@ impl StopHandle {
 #[cfg(test)]
 mod tests {
     use crate::machine::*;
+
+    /// Returns the reason `validate_vfio` gives for refusing `config`, or
+    /// `taken`.
+    fn vfio_refusal(config: &Config, restored: bool) -> &'static str {
+        match validate_vfio(config, restored) {
+            Ok(()) => "taken",
+            Err(Error::VfioConfig(why)) => why,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    }
+
+    #[cfg(all(feature = "vfio", target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_vfio_config_refused() {
+        // Paths are read last, and an existing path passes.
+        let at = std::env::temp_dir();
+        let mut config = Config {
+            payload: Payload::Firmware {
+                image: PathBuf::from("firmware"),
+            },
+            vfio: vec![at.clone()],
+            ..Default::default()
+        };
+        assert_eq!(vfio_refusal(&config, false), "taken");
+        assert_eq!(
+            vfio_refusal(&config, true),
+            "a restored guest takes no VFIO device"
+        );
+        config.vfio.push(at.join("."));
+        assert_eq!(vfio_refusal(&config, false), "duplicate PCI device");
+        config.vfio.pop();
+        config.pci = Switch::Off;
+        assert_eq!(vfio_refusal(&config, false), "requires the PCI bus");
+        config.pci = Switch::Auto;
+        config.balloon = true;
+        assert_eq!(
+            vfio_refusal(&config, false),
+            "ballooning is incompatible with pinned DMA memory"
+        );
+        config.balloon = false;
+        config.payload = Payload::default();
+        assert_eq!(vfio_refusal(&config, false), "requires firmware boot");
+    }
+
+    #[cfg(not(all(feature = "vfio", target_arch = "x86_64", target_os = "linux")))]
+    #[test]
+    fn test_vfio_refused_without_support() {
+        let config = Config {
+            payload: Payload::Firmware {
+                image: PathBuf::from("firmware"),
+            },
+            vfio: vec![std::env::temp_dir()],
+            ..Default::default()
+        };
+        assert_eq!(
+            vfio_refusal(&config, false),
+            "requires the vfio feature on x86_64 Linux"
+        );
+    }
 
     #[test]
     fn test_channel_endpoint_dropped_on_device_thread() {
