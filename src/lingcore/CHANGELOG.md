@@ -98,6 +98,12 @@
   `vfio` feature carries them, and `devices::Error` takes `Unsupported`.
 - \[[#38](https://github.com/lingcage/lingcage/pull/38)\] Add windows to PCI bus: `PciWindow`
   decodes another window of a PCI bus, of memory or of ports.
+- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] Add VFIO assignment to x86_64 guest:
+  `Config::vfio` and `--device` name host PCI functions bound to vfio-pci, put on the PCI bus of a
+  guest booted through firmware, with their BARs in a 64-bit window above RAM and a port window at
+  0xc000. A capture of such a guest is refused, a restored guest or one with a balloon takes no
+  function, and its RAM is not logged dirty. The binary is built with the `vfio` feature.
+  `machine::Error` takes `Vfio` and `VfioConfig`.
 
 ### Changed
 
@@ -130,6 +136,8 @@
   take `transport`, a `Transport` choosing `Auto`, `Mmio` or `Pci`, breaking the 0.2.0 API.
 - \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `MsiSender::IrqFd` is `'static`, breaking
   the 0.2.0 API.
+- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `Thread::Vcpu` takes `vfio`, breaking the
+  0.2.0 API.
 
 ### Fixed
 

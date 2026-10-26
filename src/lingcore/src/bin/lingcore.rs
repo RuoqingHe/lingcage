@@ -133,6 +133,14 @@ mod imp {
                    protocol, x86_64 only",
         },
         Flag {
+            name: "device",
+            value: "PATH",
+            required: false,
+            help: "host PCI function bound to vfio-pci, by its sysfs path such as \
+                   /sys/bus/pci/devices/0000:01:00.0, given once per function, needs --firmware, \
+                   and a guest with one is not captured",
+        },
+        Flag {
             name: "rtc",
             value: "on|off|auto",
             required: false,
@@ -764,6 +772,11 @@ mod imp {
                 },
             },
             balloon: parsed.value("balloon").is_some(),
+            vfio: parsed
+                .each("device")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
             channel,
             memory: 512 << 20,
             disks: parsed
@@ -1483,22 +1496,44 @@ mod imp {
         }
 
         #[test]
+        fn test_device_names_host_functions() {
+            let args: Vec<String> = [
+                "--firmware",
+                "firmware.fd",
+                "--device",
+                "/sys/bus/pci/devices/0000:01:00.0",
+                "--device=/sys/bus/pci/devices/0000:01:00.1",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            let config = config_of(&parse(&args).unwrap()).unwrap();
+            assert_eq!(
+                config.vfio,
+                [
+                    PathBuf::from("/sys/bus/pci/devices/0000:01:00.0"),
+                    PathBuf::from("/sys/bus/pci/devices/0000:01:00.1"),
+                ]
+            );
+        }
+
+        #[test]
         fn test_firmware_in_place_of_kernel() {
-            let args: Vec<String> = ["--firmware", "CLOUDHV.fd", "--disk", "disk.raw"]
+            let args: Vec<String> = ["--firmware", "firmware.fd", "--disk", "disk.raw"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
             let config = config_of(&parse(&args).unwrap()).unwrap();
             assert!(matches!(
                 config.payload,
-                Payload::Firmware { image } if image == std::path::Path::new("CLOUDHV.fd")
+                Payload::Firmware { image } if image == std::path::Path::new("firmware.fd")
             ));
         }
 
         #[test]
         fn test_reject_kernel_beside_firmware() {
             for flag in ["--kernel=bzImage", "--initrd=initrd.img", "--cmdline=quiet"] {
-                let args: Vec<String> = ["--firmware", "CLOUDHV.fd", flag]
+                let args: Vec<String> = ["--firmware", "firmware.fd", flag]
                     .iter()
                     .map(|s| s.to_string())
                     .collect();

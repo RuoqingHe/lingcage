@@ -559,6 +559,7 @@ fn assemble(
         network: None,
         confine: Some(Refusal::Trap),
         balloon: false,
+        vfio: Vec::new(),
     };
     let sink = Sink::default();
     let image = template.ram().try_clone().map_err(Error::Io)?;

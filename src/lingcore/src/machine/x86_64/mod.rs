@@ -22,7 +22,7 @@ use crate::devices::Shared;
 use crate::devices::bus::Bus;
 use crate::devices::cmos::{self, Cmos};
 use crate::devices::i8042::I8042;
-use crate::devices::pci::{PciBus, PciConfigIo, PciConfigMmio};
+use crate::devices::pci::{PciBus, PciConfigIo, PciConfigMmio, PciWindow};
 use crate::devices::pmtimer::{self, PmTimer};
 use crate::devices::serial::Serial;
 use crate::devices::shutdown::Shutdown;
@@ -77,6 +77,47 @@ const PCI_WINDOW_AT: u64 = MMIO_HOLE;
 
 /// Size of the memory window of the PCI bus.
 const PCI_WINDOW_SIZE: u64 = 640 << 20;
+
+/// First port of the port window of the PCI bus, for the I/O BARs of host
+/// PCI functions. It runs to the last port.
+const PCI_IO_AT: u16 = 0xc000;
+
+/// Size of the port window of the PCI bus.
+const PCI_IO_SIZE: u16 = 0x4000;
+
+/// `config` with `max_phys_bits` set to the width of the host when it names
+/// no width and the guest takes host PCI functions, since their 64-bit BARs
+/// go below it.
+pub(in crate::machine) fn resolve_address_width(
+    hv: &impl Hypervisor,
+    config: &Config,
+) -> Result<Config> {
+    let mut resolved = config.clone();
+    if !config.vfio.is_empty() && config.max_phys_bits.is_none() {
+        // No width is wider than 52 bits, so the host keeps its own.
+        let bits = cpuid::limit_phys_bits(&mut hv.supported_cpuid()?, 52)?;
+        resolved.max_phys_bits = Some(bits);
+    }
+    Ok(resolved)
+}
+
+/// Returns the 64-bit window of the PCI bus for the BARs of host PCI
+/// functions, from the end of RAM, 4 GiB at the lowest, to the top of the
+/// width `resolve_address_width` gave.
+fn pci_high_window(config: &Config) -> Result<(u64, u64)> {
+    let (last, size) = *layout(config.memory)
+        .last()
+        .ok_or(Error::PhysicalAddressWidth("empty RAM layout"))?;
+    let start = (last + size).max(HIGH_RAM);
+    let bits = config
+        .max_phys_bits
+        .ok_or(Error::PhysicalAddressWidth("width not resolved"))?;
+    let end = 1u64 << bits;
+    if start >= end {
+        return Err(Error::PhysicalAddressWidth("no room above RAM"));
+    }
+    Ok((start, end - start))
+}
 
 /// Guest address of the ECAM window of the PCI bus, after its memory
 /// window. `CLOUDHV.fd` expects the ECAM window at this address.
@@ -248,6 +289,19 @@ where
     let ecam = PciConfigMmio::new(pci.clone());
     bus.place_mmio(PCI_ECAM_AT, PCI_ECAM_SIZE, Box::new(ecam))?;
     bus.place_mmio(PCI_WINDOW_AT, PCI_WINDOW_SIZE, Box::new(pci.clone()))?;
+    if !config.vfio.is_empty() {
+        let (start, size) = pci_high_window(config)?;
+        bus.place_mmio(
+            start,
+            size,
+            Box::new(PciWindow::new(pci.clone(), start, false)),
+        )?;
+        bus.place_port(
+            PCI_IO_AT,
+            PCI_IO_SIZE,
+            Box::new(PciWindow::new(pci.clone(), u64::from(PCI_IO_AT), true)),
+        )?;
+    }
     Ok(Some(pci))
 }
 
@@ -292,6 +346,14 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 })
                 .collect(),
             pci: pci.then_some(acpi::Pci {
+                high: match config.vfio.is_empty() {
+                    true => None,
+                    false => Some(pci_high_window(config)?),
+                },
+                io: match config.vfio.is_empty() {
+                    true => None,
+                    false => Some((PCI_IO_AT, PCI_IO_SIZE)),
+                },
                 ecam: acpi::Named {
                     at: PCI_ECAM_AT,
                     room: PCI_ECAM_SIZE,
@@ -375,6 +437,56 @@ mod tests {
     use crate::machine::x86_64::*;
     #[cfg(all(feature = "kvm", target_os = "linux"))]
     use crate::machine::*;
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_vfio_guest_takes_width_of_host() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let mut config = Config::default();
+        let width = |config: &Config| resolve_address_width(&hv, config).unwrap().max_phys_bits;
+        assert_eq!(
+            width(&config),
+            None,
+            "a guest without functions takes a width"
+        );
+        config.vfio = vec![std::path::PathBuf::from("function")];
+        assert!(
+            width(&config).is_some(),
+            "a guest with functions takes no width"
+        );
+        config.max_phys_bits = Some(40);
+        assert_eq!(width(&config), Some(40));
+    }
+
+    #[test]
+    fn test_pci_aperture_uses_address_width_and_ram() {
+        // Keep the aperture above RAM and below the resolved CPU limit.
+        for bits in [36, 40, 46, 52] {
+            for memory in [512 << 20, 8 << 30, 32 << 30] {
+                let config = Config {
+                    memory,
+                    max_phys_bits: Some(bits),
+                    ..Default::default()
+                };
+                let (start, size) = pci_high_window(&config).unwrap();
+                assert_eq!(start + size, 1u64 << bits);
+                for (at, length) in layout(memory) {
+                    assert!(start >= at + length);
+                }
+                assert!(start >= HIGH_RAM);
+            }
+        }
+        assert!(
+            pci_high_window(&Config {
+                memory: 1 << 36,
+                max_phys_bits: Some(36),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn test_layout_skips_mmio_hole() {

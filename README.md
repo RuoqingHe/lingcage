@@ -102,7 +102,7 @@ the emulated machine.
 
 `lingcore` boots a Linux guest with the devices above, captures and clones it. KVM is the only
 backend, `x86_64` boots a bzImage with ACPI tables while `aarch64` and `riscv64` boot an Image with
-device tree. `x86_64` boots a guest through UEFI firmware as well. `lingcage` builds a template from
-a kernel and a guest image, clones it into a sandbox, runs commands through its agent over vsock and
-powers the guest off. `lingcage run` is the front end. Isolation, storage and networking are next
-milestones.
+device tree. `x86_64` boots a guest through UEFI firmware as well, and hands it host PCI functions
+through VFIO. `lingcage` builds a template from a kernel and a guest image, clones it into a
+sandbox, runs commands through its agent over vsock and powers the guest off. `lingcage run` is the
+front end. Isolation, storage and networking are next milestones.

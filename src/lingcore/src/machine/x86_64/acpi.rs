@@ -118,6 +118,10 @@ pub struct Named {
 
 /// PCI bus of a guest.
 pub struct Pci {
+    /// 64-bit memory aperture for assigned devices.
+    pub high: Option<(u64, u64)>,
+    /// I/O port aperture for assigned devices.
+    pub io: Option<(u16, u16)>,
     /// ECAM window of the bus.
     pub ecam: Named,
     /// Memory window of the bus holding each BAR placed by a guest.
@@ -365,10 +369,26 @@ fn name_pci(namespace: &mut Vec<u8>, pci: &Pci) {
         (pci.window.at + pci.window.room - 1) as u32,
         None,
     );
-    let resources = aml::Name::new(
-        aml::Path::new("_CRS"),
-        &aml::ResourceTemplate::new(vec![&buses, &ports, &window]),
-    );
+    let high = pci.high.map(|(at, size)| {
+        aml::AddressSpace::new_memory(
+            aml::AddressSpaceCacheable::NotCacheable,
+            true,
+            at,
+            at + size - 1,
+            None,
+        )
+    });
+    let io = pci.io.map(|(at, size)| {
+        aml::AddressSpace::new_io(u32::from(at), u32::from(at) + u32::from(size) - 1, None)
+    });
+    let mut ranges: Vec<&dyn Aml> = vec![&buses, &ports, &window];
+    if let Some(high) = &high {
+        ranges.push(high);
+    }
+    if let Some(io) = &io {
+        ranges.push(io);
+    }
+    let resources = aml::Name::new(aml::Path::new("_CRS"), &aml::ResourceTemplate::new(ranges));
     aml::Device::new(
         aml::Path::new("\\_SB_.PCI0"),
         vec![&hardware, &compatible, &segment, &unique, &resources],
@@ -491,6 +511,8 @@ mod tests {
         Parts {
             virtio: Vec::new(),
             pci: Some(Pci {
+                high: None,
+                io: None,
                 ecam: Named {
                     at: 0xe800_0000,
                     room: 1 << 20,
@@ -760,6 +782,33 @@ mod tests {
         // Base of the memory window and of the ECAM window, little endian.
         assert!(names(&0xc000_0000u32.to_le_bytes()), "no memory window");
         assert!(names(&0xe800_0000u32.to_le_bytes()), "no ECAM window");
+    }
+
+    #[test]
+    fn test_dsdt_names_64_bit_and_port_windows() {
+        let mut parts = pci_parts();
+        let pci = parts.pci.as_mut().expect("a PCI bus");
+        pci.high = Some((9 << 30, (1 << 40) - (9 << 30)));
+        pci.io = Some((0xc000, 0x4000));
+        let mut aml = Vec::new();
+        name_pci(&mut aml, pci);
+        // Each descriptor holds the first address of its range, then the
+        // last.
+        let has = |first: &[u8], last: &[u8]| {
+            let wanted = [first, last].concat();
+            aml.windows(wanted.len()).any(|run| run == wanted)
+        };
+        assert!(
+            has(
+                &(9u64 << 30).to_le_bytes(),
+                &((1u64 << 40) - 1).to_le_bytes()
+            ),
+            "no 64-bit window"
+        );
+        assert!(
+            has(&0xc000u32.to_le_bytes(), &0xffffu32.to_le_bytes()),
+            "no port window"
+        );
     }
 
     #[test]

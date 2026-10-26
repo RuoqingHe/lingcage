@@ -22,6 +22,7 @@ command line. API documentation is on [docs.rs](https://docs.rs/lingcore).
   riscv64 (`boot`, `acpi`, `fdt`).
 - Firmware boot on x86_64, an ELF entered by the PVH protocol, with a CMOS clock, an ACPI PM timer
   and a PCI bus the virtio devices go on (`boot`, `devices`, `virtio`).
+- Host PCI functions handed to an x86_64 guest booted through firmware, over VFIO (`vfio`).
 - Minimal device model, serial port and virtio block, filesystem, console, network and vsock devices
   (`devices`, `virtio`, `netstack`).
 - Metadata service answering a document of the caller behind the network device (`mmds`).
@@ -159,6 +160,16 @@ $ lingcore --firmware CLOUDHV.fd --disk disk.raw --vcpus 2 --memory 2G
 Restoring a snapshot with `--restore` takes the same optional device flags as the captured guest, so
 a guest captured with the CMOS clock, the PM timer or the PCI bus is restored with `--rtc=on`,
 `--pm-timer=on`, `--pci=on` or `--firmware`.
+
+With `--device` a host PCI function bound to vfio-pci goes on the PCI bus of such a guest, named by
+its sysfs path. The function keeps writing guest RAM while the guest is paused, and a guest with one
+is not captured. `--max-phys-bits` narrows the physical address width of the guest, and with it the
+64-bit window their BARs go in:
+
+```console
+$ lingcore --firmware CLOUDHV.fd --disk disk.raw --vcpus 4 --memory 8G \
+    --device /sys/bus/pci/devices/0000:01:00.0 --max-phys-bits 40
+```
 
 `lingcore --help` lists the flags and exit codes.
 
