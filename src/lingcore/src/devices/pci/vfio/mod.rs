@@ -12,9 +12,9 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use log::{error, info};
+use log::{debug, error, info};
 use vfio_bindings::bindings::vfio::*;
-use vfio_ioctls::{VfioContainer, VfioDevice};
+use vfio_ioctls::{VfioContainer, VfioDevice, VfioRegionInfoCap};
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::ioctl::ioctl_with_mut_ref;
 
@@ -24,6 +24,7 @@ use crate::devices::pci::vfio::config::{CONFIG_SIZE, Config, ROM};
 use crate::devices::pci::{COMMAND, PciBar, PciDevice};
 use crate::devices::{Blob, Device};
 use crate::hv::irq::MsiSender;
+use crate::hv::memory::{MemMapOption, VmMemory};
 use crate::hv::os::linux::irqfd::IrqFd;
 use crate::hv::os::linux::vfio::Vfio;
 use crate::hv::vcpu::VmExit;
@@ -119,6 +120,56 @@ impl Drop for DmaDomain {
             }
         }
         // The container field closes before the RAM field is dropped.
+    }
+}
+
+/// Part of a BAR mapped from the function into the host, and into the
+/// guest while the guest places the BAR in a window of the bus.
+struct Mapping {
+    index: u8,
+    offset: u64,
+    size: u64,
+    host: usize,
+    /// Guest address of the part, `None` while it is not mapped.
+    guest: Option<u64>,
+    memory: Arc<dyn VmMemory>,
+    options: MemMapOption,
+}
+
+impl Mapping {
+    /// Map the part at guest `address`, or unmap it with `None`.
+    fn relocate(&mut self, address: Option<u64>) -> io::Result<()> {
+        if address == self.guest {
+            return Ok(());
+        }
+        if let Some(old) = self.guest {
+            self.memory
+                .unmap(old, self.size)
+                .map_err(io::Error::other)?;
+            self.guest = None;
+        }
+        if let Some(new) = address {
+            self.memory
+                .mem_map(new, self.size, self.host, self.options)
+                .map_err(io::Error::other)?;
+            self.guest = Some(new);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if let Err(error) = self.relocate(None) {
+            // Keep the host mapping alive if KVM could still access it.
+            error!("VFIO BAR unmap: {error}; retaining host mapping");
+            return;
+        }
+        // SAFETY: this object uniquely owns this mmap, and its KVM slot
+        // has been removed before the host address is unmapped.
+        unsafe {
+            libc::munmap(self.host as *mut libc::c_void, self.size as usize);
+        }
     }
 }
 
@@ -223,6 +274,10 @@ impl Table {
 pub struct VfioPci {
     device: Arc<VfioDevice>,
     config: Config,
+    mappings: Vec<Mapping>,
+    /// Guest address and size of each window of the bus. A BAR outside of
+    /// them is not mapped into the guest.
+    windows: Vec<(u64, u64)>,
     msix: Vec<Vector>,
     /// MSI-X table, kept in `entries`.
     table: Option<Table>,
@@ -232,13 +287,19 @@ pub struct VfioPci {
     entries: Vec<u8>,
     /// VFIO interrupt index and vectors enabled in the function.
     active: Option<(u32, usize)>,
-    // Last, so the physical devices close before DMA RAM.
+    // Last, so physical devices and their mappings close before DMA RAM.
     _domain: Arc<DmaDomain>,
 }
 
 impl VfioPci {
     /// Open a function and prepare its BARs and interrupt routes.
-    pub fn new(path: &Path, domain: Arc<DmaDomain>, sender: impl MsiSender) -> io::Result<Self> {
+    pub fn new(
+        path: &Path,
+        domain: Arc<DmaDomain>,
+        memory: Arc<dyn VmMemory>,
+        sender: impl MsiSender,
+        windows: Vec<(u64, u64)>,
+    ) -> io::Result<Self> {
         let device = Arc::new(
             VfioDevice::new(path, domain.container.clone(), true).map_err(io::Error::other)?,
         );
@@ -282,9 +343,11 @@ impl VfioPci {
             }
         }
         let entries = msix::new_table(msix_count);
-        let result = Self {
+        let mut result = Self {
             device,
             config,
+            mappings: Vec::new(),
+            windows,
             msix: (0..msix_count)
                 .map(|_| Vector::new(&sender))
                 .collect::<io::Result<_>>()?,
@@ -295,6 +358,7 @@ impl VfioPci {
             _domain: domain,
         };
         result.write_command()?;
+        result.map_bars(memory)?;
         // Keep group descriptors open until DMA is unmapped, even after
         // the final PCI function has stopped and released its BARs.
         result
@@ -309,6 +373,110 @@ impl VfioPci {
             result.config.bars.len()
         );
         Ok(result)
+    }
+
+    /// Map into the host each part of a memory BAR that VFIO lets map, but
+    /// the pages of the MSI-X table and its pending bits. `memory` takes
+    /// each part once the guest places its BAR.
+    fn map_bars(&mut self, memory: Arc<dyn VmMemory>) -> io::Result<()> {
+        // mmap alignment is a property of the host, not the PCI device.
+        // SAFETY: sysconf has no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        if !page.is_power_of_two() {
+            return Err(io::Error::other("invalid host page size"));
+        }
+        for bar in &self.config.bars {
+            let index = u32::from(bar.index);
+            let flags = self.device.get_region_flags(index);
+            if bar.io || bar.index == ROM || flags & VFIO_REGION_INFO_FLAG_MMAP == 0 {
+                continue;
+            }
+            let options = MemMapOption {
+                read: flags & VFIO_REGION_INFO_FLAG_READ != 0,
+                write: flags & VFIO_REGION_INFO_FLAG_WRITE != 0,
+                ..MemMapOption::default()
+            };
+            let protection = if options.read { libc::PROT_READ } else { 0 }
+                | if options.write { libc::PROT_WRITE } else { 0 };
+            let caps = self.device.get_region_caps(index);
+            let mut areas = caps
+                .iter()
+                .find_map(|cap| match cap {
+                    VfioRegionInfoCap::SparseMmap(sparse) => Some(
+                        sparse
+                            .areas
+                            .iter()
+                            .map(|area| (area.offset, area.size))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_else(|| vec![(0, bar.size)]);
+            for table in [self.table, self.pending]
+                .into_iter()
+                .flatten()
+                .filter(|table| table.bar == bar.index)
+            {
+                areas = exclude(
+                    areas,
+                    table.offset & !(page - 1),
+                    (table.offset + table.length).next_multiple_of(page),
+                );
+            }
+            for (offset, size) in whole_pages(areas, bar.size, page)? {
+                // SAFETY: VFIO reports an aligned mmap-capable area. Mapping
+                // removes its KVM slot before munmap.
+                let host = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        size as usize,
+                        protection,
+                        libc::MAP_SHARED,
+                        self.device.as_raw_fd(),
+                        (self.device.get_region_offset(index) + offset) as libc::off_t,
+                    )
+                };
+                if host == libc::MAP_FAILED {
+                    return Err(io::Error::last_os_error());
+                }
+                self.mappings.push(Mapping {
+                    index: bar.index,
+                    offset,
+                    size,
+                    host: host as usize,
+                    guest: None,
+                    memory: memory.clone(),
+                    options,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Map each part of a BAR at the address the guest placed it, or unmap
+    /// it while the BAR is not decoded or lies outside of the windows.
+    fn relocate(&mut self) -> io::Result<()> {
+        let bars = self.config.decoded();
+        for mapping in &mut self.mappings {
+            let bar = bars.iter().find(|bar| {
+                bar.index == mapping.index
+                    && self.windows.iter().any(|&(start, length)| {
+                        bar.address >= start
+                            && (bar.address - start)
+                                .checked_add(bar.size)
+                                .is_some_and(|end| end <= length)
+                    })
+            });
+            let address = bar.map(|bar| bar.address + mapping.offset);
+            if address != mapping.guest {
+                debug!(
+                    "VFIO BAR{} + {:#x} mapped at {:?}",
+                    mapping.index, mapping.offset, address
+                );
+                mapping.relocate(address)?;
+            }
+        }
+        Ok(())
     }
 
     /// Write the enables the guest set to `Command` of the function, with
@@ -383,6 +551,8 @@ impl Drop for VfioPci {
         ) {
             error!("VFIO disable bus mastering: {error}");
         }
+        // Unmap while the physical VFIO descriptor is still open.
+        self.mappings.clear();
     }
 }
 
@@ -460,7 +630,7 @@ impl PciDevice for VfioPci {
             self.write_command()?;
         }
         self.interrupts()?;
-        Ok(())
+        self.relocate()
     }
 
     fn bars(&self) -> Vec<PciBar> {
@@ -605,6 +775,44 @@ fn write_region(device: &VfioDevice, index: u32, offset: u64, bytes: &[u8]) -> i
     Ok(())
 }
 
+/// Returns `areas`, each an offset and a size, without the range from
+/// `start` to `end`.
+fn exclude(areas: Vec<(u64, u64)>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut result = Vec::new();
+    for (at, size) in areas {
+        let limit = at + size;
+        if end <= at || start >= limit {
+            result.push((at, size));
+            continue;
+        }
+        if start > at {
+            result.push((at, start - at));
+        }
+        if end < limit {
+            result.push((end, limit - end));
+        }
+    }
+    result
+}
+
+/// Keep whole host pages of `areas`, each an offset and a size, within
+/// `bar_size`. Smaller or unaligned parts stay trapped and run in software.
+fn whole_pages(areas: Vec<(u64, u64)>, bar_size: u64, page: u64) -> io::Result<Vec<(u64, u64)>> {
+    let mut result = Vec::new();
+    for (offset, size) in areas {
+        if size == 0 {
+            continue;
+        }
+        if offset.checked_add(size).is_none_or(|end| end > bar_size) {
+            return Err(io::Error::other("invalid VFIO sparse mmap area"));
+        }
+        if offset.is_multiple_of(page) && size.is_multiple_of(page) {
+            result.push((offset, size));
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::devices::pci::vfio::*;
@@ -647,5 +855,49 @@ mod tests {
         // The register names the BAR in its low bits.
         let table = Table::new(0x2003, 9 * 16);
         assert_eq!((table.bar, table.offset), (3, 0x2000));
+    }
+
+    #[test]
+    fn test_trap_sub_page_bars() {
+        const PAGE: u64 = 0x1000;
+        // VFIO offers mmap on sub-page BARs too; trapping keeps them
+        // usable wherever the guest places them.
+        assert_eq!(
+            whole_pages(vec![(0, PAGE / 2)], PAGE / 2, PAGE).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            whole_pages(
+                vec![(0, PAGE / 2), (PAGE, PAGE), (2 * PAGE, PAGE / 2)],
+                3 * PAGE,
+                PAGE,
+            )
+            .unwrap(),
+            vec![(PAGE, PAGE)]
+        );
+        assert_eq!(
+            whole_pages(vec![(PAGE / 2, PAGE)], 2 * PAGE, PAGE).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            whole_pages(vec![(0, 2 * PAGE)], 2 * PAGE, PAGE).unwrap(),
+            vec![(0, 2 * PAGE)]
+        );
+        assert!(whole_pages(vec![(0, 2 * PAGE)], PAGE, PAGE).is_err());
+        assert!(whole_pages(vec![(PAGE, u64::MAX)], u64::MAX, PAGE).is_err());
+    }
+
+    #[test]
+    fn test_trap_msix_pages_in_sparse_bars() {
+        let areas = vec![(0, 0x8000), (0x1_0000, 0x2000)];
+        let areas = exclude(areas, 0x2000, 0x3000);
+        assert_eq!(
+            areas,
+            vec![(0, 0x2000), (0x3000, 0x5000), (0x1_0000, 0x2000)]
+        );
+        assert_eq!(
+            exclude(areas, 0x7000, 0x1_1000),
+            vec![(0, 0x2000), (0x3000, 0x4000), (0x1_1000, 0x1000)]
+        );
     }
 }

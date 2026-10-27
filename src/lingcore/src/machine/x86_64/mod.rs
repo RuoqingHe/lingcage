@@ -73,10 +73,10 @@ const PCI_CONFIG_SIZE: u16 = 8;
 
 /// Guest address of the memory window of the PCI bus, the start of the
 /// hole below 4 GiB. The firmware places each BAR from here on.
-const PCI_WINDOW_AT: u64 = MMIO_HOLE;
+pub(in crate::machine) const PCI_WINDOW_AT: u64 = MMIO_HOLE;
 
 /// Size of the memory window of the PCI bus.
-const PCI_WINDOW_SIZE: u64 = 640 << 20;
+pub(in crate::machine) const PCI_WINDOW_SIZE: u64 = 640 << 20;
 
 /// First port of the port window of the PCI bus, for the I/O BARs of host
 /// PCI functions. It runs to the last port.
@@ -104,7 +104,7 @@ pub(in crate::machine) fn resolve_address_width(
 /// Returns the 64-bit window of the PCI bus for the BARs of host PCI
 /// functions, from the end of RAM, 4 GiB at the lowest, to the top of the
 /// width `resolve_address_width` gave.
-fn pci_high_window(config: &Config) -> Result<(u64, u64)> {
+pub(in crate::machine) fn pci_high_window(config: &Config) -> Result<(u64, u64)> {
     let (last, size) = *layout(config.memory)
         .last()
         .ok_or(Error::PhysicalAddressWidth("empty RAM layout"))?;

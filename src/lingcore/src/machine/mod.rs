@@ -950,7 +950,7 @@ pub struct Machine<H: Hypervisor> {
     vm: H::Vm,
     /// Address space the host pages are mapped into. Dropping it unmaps
     /// them.
-    memory: <H::Vm as Vm>::Memory,
+    memory: Arc<<H::Vm as Vm>::Memory>,
     ram: GuestRam,
     devices: Devices,
     /// Guest shape from `Config`, checked against a snapshot on restore.
@@ -1091,7 +1091,7 @@ impl<H: Hypervisor> Machine<H> {
         let assembled = Instant::now();
         let since = |assembled: Instant| assembled.elapsed().as_secs_f64() * 1e3;
         let vm = hv.create_vm()?;
-        let memory = vm.create_vm_memory()?;
+        let memory = Arc::new(vm.create_vm_memory()?);
         // KVM logs the pages the guest writes, so a capture writes those
         // and skips the rest.
         let logged = MemMapOption {
@@ -1272,9 +1272,16 @@ impl<H: Hypervisor> Machine<H> {
             let pci = pci
                 .as_ref()
                 .ok_or(Error::VfioConfig("requires a PCI bus"))?;
+            let high = pci_high_window(config)?;
             for path in &config.vfio {
-                let device = VfioPci::new(path, domain.clone(), vm.create_msi_sender()?)
-                    .map_err(Error::Vfio)?;
+                let device = VfioPci::new(
+                    path,
+                    domain.clone(),
+                    memory.clone(),
+                    vm.create_msi_sender()?,
+                    vec![(PCI_WINDOW_AT, PCI_WINDOW_SIZE), high],
+                )
+                .map_err(Error::Vfio)?;
                 pci.with(|pci| pci.add_device(Box::new(device)))?;
             }
             domain.map_ram().map_err(Error::Vfio)?;
