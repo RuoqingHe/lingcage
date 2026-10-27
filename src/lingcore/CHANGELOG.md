@@ -104,6 +104,9 @@
   0xc000. A capture of such a guest is refused, a restored guest or one with a balloon takes no
   function, and its RAM is not logged dirty. The binary is built with the `vfio` feature.
   `machine::Error` takes `Vfio` and `VfioConfig`.
+- \[[#39](https://github.com/lingcage/lingcage/pull/39)\] Map BARs of VFIO device into guest: the
+  whole-page parts of a BAR VFIO lets map are mapped into the guest where it places the BAR, all but
+  the pages of the MSI-X table and its pending bits. Smaller or unaligned parts stay trapped.
 
 ### Changed
 

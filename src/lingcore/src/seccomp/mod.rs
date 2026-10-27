@@ -143,6 +143,12 @@ const KVM_IRQ_LINE: u64 = 0x4008_ae61;
 #[cfg(target_arch = "x86_64")]
 const KVM_SIGNAL_MSI: u64 = 0x4020_aea5;
 
+/// `KVM_SET_USER_MEMORY_REGION` is `_IOW(KVMIO, 0x46, struct
+/// kvm_userspace_memory_region)`, 32 bytes, from
+/// `include/uapi/linux/kvm.h`. A vCPU thread maps a BAR of a host PCI
+/// function at the address the guest moves it to.
+const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46;
+
 /// `KVM_SET_GSI_ROUTING` is `_IOW(KVMIO, 0x6a, struct kvm_irq_routing)`,
 /// eight bytes, from `include/uapi/linux/kvm.h`. A vCPU thread routes an
 /// MSI-X vector of a host PCI function the guest programs.
@@ -239,6 +245,7 @@ impl Thread {
                     }
                     let mut requests = Vec::new();
                     for wanted in [
+                        KVM_SET_USER_MEMORY_REGION,
                         KVM_SET_GSI_ROUTING,
                         KVM_IRQFD,
                         KVM_SET_DEVICE_ATTR,
@@ -420,6 +427,7 @@ mod tests {
                 // `VFIO_IOMMU_MAP_DMA`, `VFIO_DEVICE_RESET` and
                 // `KVM_CREATE_VM` stay refused.
                 for request in [
+                    KVM_SET_USER_MEMORY_REGION,
                     KVM_SET_GSI_ROUTING,
                     KVM_IRQFD,
                     KVM_SET_DEVICE_ATTR,
@@ -453,12 +461,12 @@ mod tests {
         assert_eq!(
             answers(Thread::Vcpu { vfio: true }),
             [
-                bad, bad, bad, bad, bad, bad, refused, refused, refused, bad, bad, bad, fault
+                bad, bad, bad, bad, bad, bad, bad, refused, refused, refused, bad, bad, bad, fault
             ]
         );
         assert_eq!(
             answers(Thread::Vcpu { vfio: false }),
-            [refused; 13],
+            [refused; 14],
             "a vCPU thread of a guest without functions reaches them"
         );
     }
