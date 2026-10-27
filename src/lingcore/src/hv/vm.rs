@@ -24,7 +24,7 @@ pub trait Vm: Send + Sync {
     /// vCPU type of the backend.
     type Vcpu: Vcpu;
     /// Guest memory type of the backend.
-    type Memory: VmMemory;
+    type Memory: VmMemory + 'static;
     /// Legacy line sender of the backend.
     type IrqSender: IrqSender;
     /// MSI sender of the backend.
