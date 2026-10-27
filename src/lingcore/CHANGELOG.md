@@ -138,6 +138,8 @@
   the 0.2.0 API.
 - \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `Thread::Vcpu` takes `vfio`, breaking the
   0.2.0 API.
+- \[[#39](https://github.com/lingcage/lingcage/pull/39)\] `Vm::Memory` is `'static`, breaking the
+  0.2.0 API.
 
 ### Fixed
 
