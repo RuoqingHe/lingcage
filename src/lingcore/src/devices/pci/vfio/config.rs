@@ -40,6 +40,17 @@ const BAR_MEMORY_FLAGS: u32 = 0xf;
 const ROM_ENABLE: u64 = 1 << 0;
 
 const CAPABILITY_MSI: u8 = 0x05;
+// MSI `Message Control` holds `MSI Enable` in bit 0, and the vectors the
+// function has and the driver enabled, as powers of two, in bits 3:1 and
+// 6:4.
+const MSI_ENABLE: u8 = 1 << 0;
+const MSI_CAPABLE: u8 = 0x7 << 1;
+const MSI_ENABLED: u8 = 0x7 << 4;
+const MSI_WRITABLE: u8 = MSI_ENABLE | MSI_ENABLED;
+/// Largest power of two of MSI vectors, 32 vectors.
+const MSI_POWER: u8 = 5;
+const MSI_64: u16 = 1 << 7;
+const MSI_MASKABLE: u16 = 1 << 8;
 
 const MSIX_LENGTH: usize = 12;
 /// MSI-X `Message Control` field `Table Size`, the vectors minus one.
@@ -67,6 +78,50 @@ pub(in crate::devices::pci::vfio) struct Bar {
     wide: bool,
 }
 
+/// MSI capability of the function. Its `Message Control` places the
+/// registers behind it.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::devices::pci::vfio) struct Msi {
+    at: usize,
+    pub wide: bool,
+    /// Set if the function masks each vector, with mask and pending bits.
+    maskable: bool,
+}
+
+impl Msi {
+    /// Offset of `Message Control`.
+    pub fn control(self) -> usize {
+        self.at + 2
+    }
+
+    /// Offset of `Message Address`, with `Message Upper Address` behind it
+    /// if wide.
+    pub fn address(self) -> usize {
+        self.at + 4
+    }
+
+    /// Offset of `Message Data`.
+    pub fn data(self) -> usize {
+        self.address() + if self.wide { 8 } else { 4 }
+    }
+
+    /// Offset of `Mask Bits`, if the function masks each vector.
+    pub fn mask(self) -> Option<usize> {
+        self.maskable.then_some(self.data() + 4)
+    }
+
+    /// Offset of `Pending Bits`, if the function masks each vector.
+    pub fn pending(self) -> Option<usize> {
+        self.maskable.then_some(self.data() + 8)
+    }
+
+    /// Offset past the end of the capability.
+    fn end(self) -> usize {
+        self.pending()
+            .map_or(self.data() + 2, |pending| pending + 4)
+    }
+}
+
 /// Returns the offset of the register of BAR `index`, or of the expansion
 /// ROM.
 fn register(index: u8) -> usize {
@@ -75,6 +130,12 @@ fn register(index: u8) -> usize {
     } else {
         BAR0 + usize::from(index) * 4
     }
+}
+
+/// Returns the power of two of the MSI vectors the function has, as
+/// `Message Control` `control` names it.
+fn capable(control: u8) -> u8 {
+    ((control & MSI_CAPABLE) >> 1).min(MSI_POWER)
 }
 
 /// Configuration space of the function as its guest sees it.
@@ -86,6 +147,7 @@ pub(in crate::devices::pci::vfio) struct Config {
     /// Bits of each emulated byte the guest may write.
     writable: Vec<u8>,
     pub bars: Vec<Bar>,
+    pub msi: Option<Msi>,
     /// Offset of the MSI-X capability.
     pub msix: Option<usize>,
 }
@@ -93,7 +155,7 @@ pub(in crate::devices::pci::vfio) struct Config {
 impl Config {
     /// Create the configuration space of a function from `bytes` read from
     /// it, and `sizes` of its BARs and its expansion ROM. A function without
-    /// MSI-X is refused, as neither INTx nor MSI is offered.
+    /// MSI or MSI-X is refused, as INTx is not offered.
     pub fn new(mut bytes: Vec<u8>, sizes: [u64; 7]) -> io::Result<Self> {
         bytes.resize(CONFIG_SIZE, 0);
         let mut config = Self {
@@ -101,6 +163,7 @@ impl Config {
             emulated: vec![false; CONFIG_SIZE],
             writable: vec![0; CONFIG_SIZE],
             bars: Vec::new(),
+            msi: None,
             msix: None,
         };
         // INTx and legacy VGA routing are not offered. GPU drivers use MSI
@@ -170,12 +233,11 @@ impl Config {
         self.emulated[at..at + length].fill(true);
     }
 
-    /// Walk the capabilities, keeping here each header and the MSI-X
-    /// capability. MSI is not offered and is unlinked.
+    /// Walk the capabilities, keeping here each header, and the MSI and
+    /// MSI-X capabilities.
     fn capabilities(&mut self) -> io::Result<()> {
         self.shadow(CAPABILITIES_POINTER, 1);
         let mut at = usize::from(self.bytes[CAPABILITIES_POINTER]);
-        let mut link = CAPABILITIES_POINTER;
         let mut seen = [false; EXTENDED];
         while at != 0 {
             if !(FIRST_CAPABILITY..=EXTENDED - 4).contains(&at) || !at.is_multiple_of(4) || seen[at]
@@ -185,20 +247,42 @@ impl Config {
             seen[at] = true;
             self.shadow(at, 2);
             match self.bytes[at] {
-                CAPABILITY_MSI => self.bytes[link] = self.bytes[at + 1],
-                CAPABILITY_MSIX => {
-                    self.take_msix(at)?;
-                    link = at + 1;
-                }
-                _ => link = at + 1,
+                CAPABILITY_MSI => self.take_msi(at)?,
+                CAPABILITY_MSIX => self.take_msix(at)?,
+                _ => {}
             }
             at = usize::from(self.bytes[at + 1]);
         }
-        if self.msix.is_none() {
+        if self.msi.is_none() && self.msix.is_none() {
             return Err(io::Error::other(
-                "VFIO device needs MSI-X; INTx and MSI are unsupported",
+                "VFIO device needs MSI or MSI-X; INTx is unsupported",
             ));
         }
+        Ok(())
+    }
+
+    /// Keep here the MSI capability at `at`, with `MSI Enable` and
+    /// `Multiple Message Enable` clear.
+    fn take_msi(&mut self, at: usize) -> io::Result<()> {
+        let control = self.read(at + 2, 2) as u16;
+        let msi = Msi {
+            at,
+            wide: control & MSI_64 != 0,
+            maskable: control & MSI_MASKABLE != 0,
+        };
+        if msi.end() > EXTENDED {
+            return Err(io::Error::other("truncated MSI capability"));
+        }
+        self.shadow(at, msi.end() - at);
+        self.bytes[msi.control()] &= !MSI_WRITABLE;
+        self.writable[msi.control()] = MSI_WRITABLE;
+        // The message address is aligned to four bytes.
+        self.writable[msi.address()..msi.data() + 2].fill(0xff);
+        self.writable[msi.address()] = 0xfc;
+        if let Some(mask) = msi.mask() {
+            self.writable[mask..mask + 4].fill(0xff);
+        }
+        self.msi = Some(msi);
         Ok(())
     }
 
@@ -292,6 +376,27 @@ impl Config {
     pub fn write_byte(&mut self, at: usize, value: u8) {
         let mask = self.writable[at];
         self.bytes[at] = (self.bytes[at] & !mask) | (value & mask);
+        if let Some(msi) = self.msi {
+            // Clamp MME to MMC so enabled vectors stay within MMC.
+            let control = self.bytes[msi.control()];
+            let enabled = ((control & MSI_ENABLED) >> 4).min(capable(control));
+            self.bytes[msi.control()] = (control & !MSI_ENABLED) | (enabled << 4);
+        }
+    }
+
+    /// Returns the vectors of the MSI capability, none without one.
+    pub fn msi_vectors(&self) -> usize {
+        self.msi
+            .map_or(0, |msi| 1 << capable(self.bytes[msi.control()]))
+    }
+
+    /// Returns the vectors the driver enabled through MSI, none with MSI
+    /// disabled.
+    pub fn msi_enabled(&self) -> usize {
+        match self.msi.map(|msi| self.bytes[msi.control()]) {
+            Some(control) if control & MSI_ENABLE != 0 => 1 << ((control & MSI_ENABLED) >> 4),
+            _ => 0,
+        }
     }
 
     /// Returns the vectors of the MSI-X capability, none without one.
@@ -396,19 +501,35 @@ mod tests {
     }
 
     #[test]
-    fn test_hide_intx_and_msi() {
-        let config = gpu();
+    fn test_shadow_interrupts_and_capability_headers() {
+        let mut config = gpu();
+        config.write_byte(0x42, 0xff);
+        assert_eq!(config.read(0x42, 1), 0xc9);
+        config.write_byte(0x40, 0xff);
+        assert_eq!(config.read(0x40, 1), 5);
+        assert!(config.emulated[0x44]);
         assert_eq!(config.read(0x3d, 1), 0);
-        // The capabilities pointer passes over MSI at 0x40 to MSI-X.
-        assert_eq!(config.read(0x34, 1), 0x60);
-        // So does a capability ahead of MSI.
-        let mut bytes = vec![0; CONFIG_SIZE];
-        bytes[0x34] = 0x60;
-        bytes[0x40] = 5;
-        bytes[0x60] = 0x11;
-        bytes[0x61] = 0x40;
-        let config = Config::new(bytes, [0; 7]).unwrap();
-        assert_eq!(config.read(0x61, 1), 0);
+    }
+
+    #[test]
+    fn test_place_registers_of_maskable_msi() {
+        let mut bytes = gpu().bytes;
+        // 64-bit address, a mask bit per vector and four vectors.
+        let control = MSI_MASKABLE | MSI_64 | (2 << 1);
+        bytes[0x42..0x44].copy_from_slice(&control.to_le_bytes());
+        let mut config = Config::new(bytes, [0; 7]).unwrap();
+        let msi = config.msi.unwrap();
+        assert_eq!(
+            (msi.data(), msi.mask(), msi.pending()),
+            (0x4c, Some(0x50), Some(0x54))
+        );
+        // The capability ends behind the pending bits.
+        assert!(config.emulated[0x57]);
+        assert!(!config.emulated[0x58]);
+        assert_eq!(config.msi_vectors(), 4);
+        assert_eq!(config.msi_enabled(), 0);
+        config.write_byte(0x42, MSI_ENABLE | (1 << 4));
+        assert_eq!(config.msi_enabled(), 2);
     }
 
     #[test]

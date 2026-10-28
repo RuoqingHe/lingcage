@@ -278,6 +278,7 @@ pub struct VfioPci {
     /// Guest address and size of each window of the bus. A BAR outside of
     /// them is not mapped into the guest.
     windows: Vec<(u64, u64)>,
+    msi: Vec<Vector>,
     msix: Vec<Vector>,
     /// MSI-X table, kept in `entries`.
     table: Option<Table>,
@@ -311,14 +312,21 @@ impl VfioPci {
         read_region(&device, VFIO_PCI_CONFIG_REGION_INDEX, 0, &mut bytes[..len])?;
         let sizes = std::array::from_fn(|i| device.get_region_size(i as u32));
         let config = Config::new(bytes, sizes)?;
+        let msi_count = config.msi_vectors();
         let msix_count = config.msix_vectors();
-        if device
-            .get_irq_info(VFIO_PCI_MSIX_IRQ_INDEX)
-            .is_none_or(|irq| irq.count < msix_count as u32)
-        {
-            return Err(io::Error::other(
-                "VFIO interrupt count does not match PCI capability",
-            ));
+        for (kind, count) in [
+            (VFIO_PCI_MSI_IRQ_INDEX, msi_count),
+            (VFIO_PCI_MSIX_IRQ_INDEX, msix_count),
+        ] {
+            if count > 0
+                && device
+                    .get_irq_info(kind)
+                    .is_none_or(|irq| irq.count < count as u32)
+            {
+                return Err(io::Error::other(
+                    "VFIO interrupt count does not match PCI capability",
+                ));
+            }
         }
         // `Table Offset/Table BIR` and `PBA Offset/PBA BIR` follow
         // `Message Control`. The pending bits are read in quadwords.
@@ -348,6 +356,9 @@ impl VfioPci {
             config,
             mappings: Vec::new(),
             windows,
+            msi: (0..msi_count)
+                .map(|_| Vector::new(&sender))
+                .collect::<io::Result<_>>()?,
             msix: (0..msix_count)
                 .map(|_| Vector::new(&sender))
                 .collect::<io::Result<_>>()?,
@@ -368,7 +379,7 @@ impl VfioPci {
             .unwrap()
             .push(result.device.clone());
         info!(
-            "VFIO {}: {} BARs, {msix_count} MSI-X vectors",
+            "VFIO {}: {} BARs, {msi_count} MSI / {msix_count} MSI-X vectors",
             path.display(),
             result.config.bars.len()
         );
@@ -494,11 +505,22 @@ impl VfioPci {
         )
     }
 
-    /// Enable MSI-X in the function once the guest enables it, and route each
-    /// vector to the message the guest programmed.
+    /// Enable in the function the interrupts the guest enabled, MSI-X before
+    /// MSI, and route each vector to the message the guest programmed.
     fn interrupts(&mut self) -> io::Result<()> {
         let (msix_enabled, function_mask) = self.config.msix_control();
-        let next = msix_enabled.then_some((VFIO_PCI_MSIX_IRQ_INDEX, self.msix.len()));
+        let count = if msix_enabled {
+            0
+        } else {
+            self.config.msi_enabled()
+        };
+        let next = if msix_enabled {
+            Some((VFIO_PCI_MSIX_IRQ_INDEX, self.msix.len()))
+        } else if count > 0 {
+            Some((VFIO_PCI_MSI_IRQ_INDEX, count))
+        } else {
+            None
+        };
         if next != self.active
             && let Some((kind, _)) = self.active
         {
@@ -517,13 +539,29 @@ impl VfioPci {
                 !msix_enabled || function_mask || msix::masked(entry),
             )?;
         }
+        if let Some(msi) = self.config.msi {
+            let address = self
+                .config
+                .read(msi.address(), if msi.wide { 8 } else { 4 });
+            let data = self.config.read(msi.data(), 2) as u32;
+            let mask = msi.mask().map_or(0, |at| self.config.read(at, 4) as u32);
+            for (i, vector) in self.msi.iter_mut().enumerate() {
+                let (data, masked) = msi_route(i, count, data, mask);
+                vector.program(address, data, masked)?;
+            }
+        }
         if next != self.active
             && let Some((kind, count)) = next
         {
+            let vectors = if kind == VFIO_PCI_MSI_IRQ_INDEX {
+                &self.msi
+            } else {
+                &self.msix
+            };
             self.device
                 .enable_irq(
                     kind,
-                    self.msix[..count]
+                    vectors[..count]
                         .iter()
                         .map(|vector| &vector.event)
                         .collect(),
@@ -591,6 +629,19 @@ impl PciDevice for VfioPci {
                 *byte = self.config.bytes[at + i];
             }
         }
+        // MSI pending bits are the signals the vectors hold.
+        if let Some(pending) = self.config.msi.and_then(|msi| msi.pending())
+            && overlaps(at, size, pending, 4)
+        {
+            let bits = self.msi.iter().enumerate().fold(0u32, |bits, (i, vector)| {
+                bits | (u32::from(vector.pending()) << i)
+            });
+            for (i, byte) in value[..size].iter_mut().enumerate() {
+                if (pending..pending + 4).contains(&(at + i)) {
+                    *byte = bits.to_le_bytes()[at + i - pending];
+                }
+            }
+        }
         u32::from_le_bytes(value)
     }
 
@@ -630,6 +681,18 @@ impl PciDevice for VfioPci {
             self.write_command()?;
         }
         self.interrupts()?;
+        if let Some(msi) = self.config.msi
+            && overlaps(at, size, msi.control(), 2)
+        {
+            // VFIO allocates MSI vectors with MSI Enable clear. Write the
+            // control word after VFIO_DEVICE_SET_IRQS.
+            write_region(
+                &self.device,
+                VFIO_PCI_CONFIG_REGION_INDEX,
+                msi.control() as u64,
+                &(self.config.read(msi.control(), 2) as u16).to_le_bytes(),
+            )?;
+        }
         self.relocate()
     }
 
@@ -813,6 +876,15 @@ fn whole_pages(areas: Vec<(u64, u64)>, bar_size: u64, page: u64) -> io::Result<V
     Ok(result)
 }
 
+/// Message data and masked state of MSI vector `vector`, when the guest
+/// enabled `count` vectors of base `data` and `mask`.
+fn msi_route(vector: usize, count: usize, data: u32, mask: u32) -> (u32, bool) {
+    // Vector `vector` of several carries `vector` in the low bits of the data.
+    let data = (data & !(count.saturating_sub(1) as u32)) | vector as u32;
+    let masked = vector >= count || mask & (1 << vector) != 0;
+    (data, masked)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::devices::pci::vfio::*;
@@ -855,6 +927,24 @@ mod tests {
         // The register names the BAR in its low bits.
         let table = Table::new(0x2003, 9 * 16);
         assert_eq!((table.bar, table.offset), (3, 0x2000));
+    }
+
+    #[test]
+    fn test_route_msi_vectors() {
+        const DATA: u32 = 0x0043;
+        const MASK: u32 = 0b0101;
+        // Four vectors replace the low two bits of the data with the index,
+        // and a mask bit or an index past the enabled count masks a vector.
+        assert_eq!(msi_route(0, 4, DATA, MASK), (0x0040, true));
+        assert_eq!(msi_route(1, 4, DATA, MASK), (0x0041, false));
+        assert_eq!(msi_route(2, 4, DATA, MASK), (0x0042, true));
+        assert_eq!(msi_route(3, 4, DATA, MASK), (0x0043, false));
+        assert_eq!(msi_route(4, 4, DATA, 0), (0x0044, true));
+        // A single vector keeps all bits of the data.
+        assert_eq!(msi_route(0, 1, DATA, 0), (DATA, false));
+        assert_eq!(msi_route(0, 1, DATA, 1), (DATA, true));
+        // With MSI disabled, each vector is masked.
+        assert_eq!(msi_route(0, 0, DATA, 0), (DATA, true));
     }
 
     #[test]
