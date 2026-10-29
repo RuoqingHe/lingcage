@@ -140,6 +140,13 @@ pub trait Vcpu: Send {
     #[cfg(target_arch = "x86_64")]
     fn set_cpuid(&mut self, entries: &[CpuidEntry]) -> Result<()>;
 
+    /// Enable the Hyper-V synthetic interrupt controller of the vCPU,
+    /// keeping its message and event pages. Default returns `Unsupported`.
+    #[cfg(target_arch = "x86_64")]
+    fn enable_hyperv_synic(&mut self) -> Result<()> {
+        Err(Error::Unsupported("enable_hyperv_synic"))
+    }
+
     /// Write model specific registers by index in the given order, for a
     /// guest entered without firmware. Register refused by the vCPU is
     /// reported as `Error::Partial` with its index, the ones before it in
