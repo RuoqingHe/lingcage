@@ -40,6 +40,8 @@ use crate::hv::backend::kvm::x86_64::MSR_BATCH;
 #[cfg(target_arch = "x86_64")]
 use crate::hv::backend::kvm::x86_64::cpuid::to_kvm;
 #[cfg(target_arch = "x86_64")]
+use crate::hv::backend::kvm::x86_64::hyperv;
+#[cfg(target_arch = "x86_64")]
 use crate::hv::backend::kvm::x86_64::state::VcpuState;
 use crate::hv::vcpu::{Stopper, Vcpu, VmEntry, VmExit};
 use crate::hv::{Error, Result};
@@ -123,6 +125,10 @@ pub struct KvmVcpu {
     /// MSR indices read by a capture, from `KVM_GET_MSR_INDEX_LIST`.
     #[cfg(target_arch = "x86_64")]
     msrs: Arc<[u32]>,
+    /// Set once the Hyper-V synthetic interrupt controller is enabled, a
+    /// capture then reads its MSRs as well.
+    #[cfg(target_arch = "x86_64")]
+    synic: bool,
 }
 
 impl KvmVcpu {
@@ -164,6 +170,8 @@ impl KvmVcpu {
             xsave_size,
             #[cfg(target_arch = "x86_64")]
             msrs,
+            #[cfg(target_arch = "x86_64")]
+            synic: false,
         })
     }
 }
@@ -232,10 +240,15 @@ impl Vcpu for KvmVcpu {
                 // in the run page and the guest is re-entered.
                 #[cfg(target_arch = "riscv64")]
                 Ok(VcpuExit::Unsupported(KVM_EXIT_RISCV_SBI | KVM_EXIT_RISCV_CSR)) => {}
+                // Hyper-V exit is answered the same way.
+                #[cfg(target_arch = "x86_64")]
+                Ok(VcpuExit::Hyperv) => {}
                 _ => break result,
             }
             #[cfg(target_arch = "riscv64")]
             riscv64::vcpu::answer(self.fd.get_kvm_run());
+            #[cfg(target_arch = "x86_64")]
+            hyperv::answer(self.fd.get_kvm_run());
         };
 
         let exit = match outcome {
@@ -397,6 +410,31 @@ impl Vcpu for KvmVcpu {
     }
 
     #[cfg(target_arch = "x86_64")]
+    fn enable_hyperv_synic(&mut self) -> Result<()> {
+        let cap = kvm_bindings::kvm_enable_cap {
+            cap: kvm_bindings::KVM_CAP_HYPERV_SYNIC2,
+            ..Default::default()
+        };
+        self.fd
+            .enable_cap(&cap)
+            .map_err(kvm_err("KVM_ENABLE_CAP"))?;
+        // Linux 5.14 faults in the guest on Hyper-V MSRs and hypercalls
+        // the leaves do not offer. Older hosts lack the capability.
+        let enforce = kvm_bindings::kvm_enable_cap {
+            cap: kvm_bindings::KVM_CAP_HYPERV_ENFORCE_CPUID,
+            args: [1, 0, 0, 0],
+            ..Default::default()
+        };
+        if let Err(error) = self.fd.enable_cap(&enforce)
+            && error.errno() != libc::EINVAL
+        {
+            return Err(kvm_err("KVM_ENABLE_CAP")(error));
+        }
+        self.synic = true;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn set_msrs(&mut self, msrs: &[(u32, u64)]) -> Result<()> {
         let entries = msrs
             .iter()
@@ -425,7 +463,12 @@ impl Vcpu for KvmVcpu {
 
     #[cfg(target_arch = "x86_64")]
     fn get_state(&self) -> Result<StateBlob> {
-        VcpuState::capture(&self.fd, self.xsave_size, &self.msrs)
+        if !self.synic {
+            return VcpuState::capture(&self.fd, self.xsave_size, &self.msrs);
+        }
+        let mut msrs = self.msrs.to_vec();
+        msrs.extend(hyperv::synic_msrs());
+        VcpuState::capture(&self.fd, self.xsave_size, &msrs)
     }
 
     #[cfg(target_arch = "x86_64")]

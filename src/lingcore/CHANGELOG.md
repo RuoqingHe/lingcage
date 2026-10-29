@@ -112,6 +112,10 @@
   precedence. A function without MSI-X is no longer refused.
 - \[[#41](https://github.com/lingcage/lingcage/pull/41)\] Add `Hypervisor::supported_hyperv_cpuid`:
   the Hyper-V leaves a hypervisor supports for a guest.
+- \[[#41](https://github.com/lingcage/lingcage/pull/41)\] Add `Vcpu::enable_hyperv_synic`: the
+  Hyper-V synthetic interrupt controller of a vCPU, keeping its message and event pages on enable,
+  with its MSRs captured and restored. On hosts that enforce the leaves, MSRs and hypercalls outside
+  them fault in the guest.
 
 ### Changed
 
