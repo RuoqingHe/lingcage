@@ -18,6 +18,8 @@ use crate::hv::backend::kvm::kvm_err;
 use crate::hv::backend::kvm::vm::KvmVm;
 #[cfg(target_arch = "x86_64")]
 use crate::hv::backend::kvm::x86_64::cpuid::from_kvm;
+#[cfg(target_arch = "x86_64")]
+use crate::hv::backend::kvm::x86_64::hyperv;
 use crate::hv::hypervisor::Hypervisor;
 use crate::hv::{Error, Result};
 
@@ -70,6 +72,11 @@ impl Hypervisor for KvmHv {
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(kvm_err("KVM_GET_SUPPORTED_CPUID"))?;
         Ok(cpuid.as_slice().iter().map(from_kvm).collect())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn supported_hyperv_cpuid(&self) -> Result<Vec<CpuidEntry>> {
+        hyperv::supported_cpuid(&self.kvm)
     }
 
     fn create_vm(&self) -> Result<KvmVm> {

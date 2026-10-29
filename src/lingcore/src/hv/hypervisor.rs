@@ -23,6 +23,14 @@ pub trait Hypervisor {
     /// a vCPU takes through `Vcpu::set_cpuid` is drawn from it.
     #[cfg(target_arch = "x86_64")]
     fn supported_cpuid(&self) -> Result<Vec<CpuidEntry>>;
+
+    /// Returns Hyper-V leaves the hypervisor supports for a guest, the
+    /// ones from `0x4000_0000` on. A guest is offered no bit outside of
+    /// them. Default returns `Unsupported`.
+    #[cfg(target_arch = "x86_64")]
+    fn supported_hyperv_cpuid(&self) -> Result<Vec<CpuidEntry>> {
+        Err(Error::Unsupported("supported_hyperv_cpuid"))
+    }
 }
 
 /// Opened hypervisor of a backend. Variants carried by a build depend on

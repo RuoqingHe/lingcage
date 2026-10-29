@@ -110,6 +110,8 @@
 - \[[#40](https://github.com/lingcage/lingcage/pull/40)\] Add MSI to VFIO device: the guest may
   enable the MSI of a host PCI function, up to the vectors the function has, with MSI-X taking
   precedence. A function without MSI-X is no longer refused.
+- \[[#41](https://github.com/lingcage/lingcage/pull/41)\] Add `Hypervisor::supported_hyperv_cpuid`:
+  the Hyper-V leaves a hypervisor supports for a guest.
 
 ### Changed
 
