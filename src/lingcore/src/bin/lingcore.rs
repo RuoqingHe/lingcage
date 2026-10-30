@@ -133,6 +133,13 @@ mod imp {
                    protocol, x86_64 only",
         },
         Flag {
+            name: "hyperv",
+            value: "",
+            required: false,
+            help: "offer the Hyper-V interface to the guest, with the synthetic interrupt \
+                   controller of each vCPU, x86_64 only",
+        },
+        Flag {
             name: "device",
             value: "PATH",
             required: false,
@@ -772,6 +779,7 @@ mod imp {
                 },
             },
             balloon: parsed.value("balloon").is_some(),
+            hyperv: parsed.value("hyperv").is_some(),
             vfio: parsed
                 .each("device")
                 .into_iter()
@@ -1493,6 +1501,20 @@ mod imp {
                 .collect();
             let channel = config_of(&parse(&args).unwrap()).unwrap().channel.unwrap();
             assert!(matches!(channel.ports, Ports::Named(ports) if ports.len() == 1));
+        }
+
+        #[test]
+        fn test_hyperv_flag() {
+            let args: Vec<String> = ["--firmware", "firmware.fd", "--hyperv"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(config_of(&parse(&args).unwrap()).unwrap().hyperv);
+            let args: Vec<String> = ["--firmware", "firmware.fd"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(!config_of(&parse(&args).unwrap()).unwrap().hyperv);
         }
 
         #[test]

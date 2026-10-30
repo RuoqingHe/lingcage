@@ -227,8 +227,8 @@ pub enum Error {
         /// Format version named by the snapshot.
         version: u32,
     },
-    /// Shape of the snapshot (RAM size and vCPU count) does not match this
-    /// guest, or its RAM image is too short.
+    /// Shape of the snapshot (RAM size, vCPU count and Hyper-V interface)
+    /// does not match this guest, or its RAM image is too short.
     #[error("snapshot does not fit shape of the guest")]
     SnapshotShape,
     /// vCPU or device thread did not park within `HOLD_WITHIN`, or a vCPU
@@ -541,6 +541,10 @@ pub struct Config {
     /// paths in the order of their slots on the bus. The host binds each
     /// to vfio-pci first.
     pub vfio: Vec<PathBuf>,
+    /// Hyper-V interface of an x86_64 guest, a subset of the Hyper-V
+    /// leaves the host supports in place of KVM leaves, with SynIC on
+    /// each vCPU. A Linux guest loses `kvm-clock` and other KVM features.
+    pub hyperv: bool,
 }
 
 impl Default for Config {
@@ -561,6 +565,7 @@ impl Default for Config {
             confine: None,
             balloon: false,
             vfio: Vec::new(),
+            hyperv: false,
         }
     }
 }
@@ -956,6 +961,7 @@ pub struct Machine<H: Hypervisor> {
     /// Guest shape from `Config`, checked against a snapshot on restore.
     memory_size: u64,
     vcpu_count: u16,
+    hyperv: bool,
     /// Share of the console UART for input, the bus owns the other one.
     console: Arc<dyn Receive>,
     /// vCPUs, each one shared with the thread driving it. Thread holds the
@@ -1066,6 +1072,10 @@ impl<H: Hypervisor> Machine<H> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         if config.pci == Switch::On {
             return Err(Error::NoDevice("PCI bus"));
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if config.hyperv {
+            return Err(Error::NoDevice("Hyper-V interface"));
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         if config.max_phys_bits.is_some() {
@@ -1313,6 +1323,7 @@ impl<H: Hypervisor> Machine<H> {
             console: Arc::new(uart),
             memory_size: config.memory,
             vcpu_count: config.vcpus,
+            hyperv: config.hyperv,
             vcpus,
             stoppers,
             threads: Vec::new(),
@@ -1389,6 +1400,7 @@ impl<H: Hypervisor> Machine<H> {
         Ok(Snapshot::new(
             self.memory_size,
             self.vcpu_count,
+            self.hyperv,
             reported(self.vm.get_irqchip_state())?,
             reported(self.vm.get_clock())?,
             processors,
@@ -1526,7 +1538,7 @@ impl<H: Hypervisor> Machine<H> {
                 to: State::Created,
             });
         }
-        snapshot.fits(self.memory_size, self.vcpu_count)?;
+        snapshot.fits(self.memory_size, self.vcpu_count, self.hyperv)?;
 
         if let Some(blob) = snapshot.irqchip() {
             self.vm.set_irqchip_state(blob)?;
@@ -2509,6 +2521,32 @@ mod tests {
                 cmdline: String::new(),
             },
             pci: Switch::On,
+            memory: 16 << 20,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Machine::new(&hv, &config, Vec::new()),
+            Err(Error::NoDevice(_))
+        ));
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    #[test]
+    fn test_reject_hyperv() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let config = Config {
+            payload: Payload::Kernel {
+                image: PathBuf::from("/nonexistent/kernel"),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            hyperv: true,
             memory: 16 << 20,
             ..Default::default()
         };

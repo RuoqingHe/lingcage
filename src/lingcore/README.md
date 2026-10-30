@@ -23,6 +23,8 @@ command line. API documentation is on [docs.rs](https://docs.rs/lingcore).
 - Firmware boot on x86_64, an ELF entered by the PVH protocol, with a CMOS clock, an ACPI PM timer
   and a PCI bus the virtio devices go on (`boot`, `devices`, `virtio`).
 - Host PCI functions handed to an x86_64 guest booted through firmware, over VFIO (`vfio`).
+- Hyper-V interface offered to an x86_64 guest, with a synthetic interrupt controller on each vCPU
+  (`machine`).
 - Minimal device model, serial port and virtio block, filesystem, console, network and vsock devices
   (`devices`, `virtio`, `netstack`).
 - Metadata service answering a document of the caller behind the network device (`mmds`).
@@ -170,6 +172,11 @@ is not captured. `--max-phys-bits` narrows the physical address width of the gue
 $ lingcore --firmware CLOUDHV.fd --disk disk.raw --vcpus 4 --memory 8G \
     --device /sys/bus/pci/devices/0000:01:00.0 --max-phys-bits 40
 ```
+
+`--hyperv` offers the guest a subset of the Hyper-V interface the host supports in place of the one
+of KVM: MSRs KVM serves itself and a synthetic interrupt controller on each vCPU, without
+hypercalls. A Linux guest given `--hyperv` loses KVM paravirtual features such as `kvm-clock`. A
+capture of such a guest restores only onto a guest with it.
 
 `lingcore --help` lists the flags and exit codes.
 

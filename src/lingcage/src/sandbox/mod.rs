@@ -560,6 +560,7 @@ fn assemble(
         confine: Some(Refusal::Trap),
         balloon: false,
         vfio: Vec::new(),
+        hyperv: false,
     };
     let sink = Sink::default();
     let image = template.ram().try_clone().map_err(Error::Io)?;
