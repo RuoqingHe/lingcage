@@ -26,9 +26,11 @@ const FORMAT_VERSION: u32 = 1;
 #[serde(default)]
 pub struct Snapshot {
     format: u32,
-    /// Guest shape, RAM size and vCPU count, checked by `fits`.
+    /// Guest shape, RAM size, vCPU count and Hyper-V interface, checked by
+    /// `fits`. A snapshot without `hyperv` was taken without the interface.
     memory: u64,
     vcpus: u16,
+    hyperv: bool,
     /// Interrupt controller state, if reported by the backend.
     irqchip: Option<StateBlob>,
     /// Clock state, if reported by the backend.
@@ -45,6 +47,7 @@ impl Default for Snapshot {
             format: FORMAT_VERSION,
             memory: 0,
             vcpus: 0,
+            hyperv: false,
             irqchip: None,
             clock: None,
             processors: Vec::new(),
@@ -58,6 +61,7 @@ impl Snapshot {
     pub(in crate::machine) fn new(
         memory: u64,
         vcpus: u16,
+        hyperv: bool,
         irqchip: Option<StateBlob>,
         clock: Option<StateBlob>,
         processors: Vec<StateBlob>,
@@ -67,6 +71,7 @@ impl Snapshot {
             format: FORMAT_VERSION,
             memory,
             vcpus,
+            hyperv,
             irqchip,
             clock,
             processors,
@@ -92,10 +97,11 @@ impl Snapshot {
     }
 
     /// Returns `SnapshotShape` unless the snapshot was taken from a guest of
-    /// `memory` bytes and `vcpus` vCPUs, and carries one state per vCPU.
-    /// Device entries are matched by `Blob::kind` instead of counted.
-    pub(crate) fn fits(&self, memory: u64, vcpus: u16) -> Result<()> {
-        if self.memory != memory || self.vcpus != vcpus {
+    /// `memory` bytes and `vcpus` vCPUs, with the Hyper-V interface as
+    /// `hyperv` says, and carries one state per vCPU. Device entries are
+    /// matched by `Blob::kind` instead of counted.
+    pub(crate) fn fits(&self, memory: u64, vcpus: u16, hyperv: bool) -> Result<()> {
+        if self.memory != memory || self.vcpus != vcpus || self.hyperv != hyperv {
             return Err(Error::SnapshotShape);
         }
         if self.processors.len() != usize::from(vcpus) {
@@ -133,6 +139,7 @@ mod tests {
         Snapshot::new(
             memory,
             vcpus,
+            false,
             None,
             None,
             (0..vcpus)
@@ -150,15 +157,44 @@ mod tests {
     #[test]
     fn test_reject_other_shape() {
         let snapshot = taken(16 << 20, 2, 3);
-        snapshot.fits(16 << 20, 2).expect("fit its own shape");
+        snapshot
+            .fits(16 << 20, 2, false)
+            .expect("fit its own shape");
 
         // Another RAM size or vCPU count is refused.
         for (memory, vcpus) in [(32 << 20, 2), (16 << 20, 4)] {
             assert!(
-                matches!(snapshot.fits(memory, vcpus), Err(Error::SnapshotShape)),
+                matches!(
+                    snapshot.fits(memory, vcpus, false),
+                    Err(Error::SnapshotShape)
+                ),
                 "snapshot fits {memory} bytes and {vcpus} vCPUs"
             );
         }
+    }
+
+    #[test]
+    fn test_reject_other_hyperv() {
+        let mut snapshot = taken(16 << 20, 2, 0);
+        snapshot.hyperv = true;
+        snapshot
+            .fits(16 << 20, 2, true)
+            .expect("fit its own interface");
+        assert!(matches!(
+            snapshot.fits(16 << 20, 2, false),
+            Err(Error::SnapshotShape)
+        ));
+
+        // A snapshot written without the field was taken without it.
+        let mut written = Vec::new();
+        taken(16 << 20, 2, 0).write_to(&mut written).unwrap();
+        let written = String::from_utf8(written)
+            .unwrap()
+            .replace("\"hyperv\":false,", "");
+        assert!(!written.contains("hyperv"));
+        let read = Snapshot::read_from(&mut written.as_bytes()).unwrap();
+        read.fits(16 << 20, 2, false)
+            .expect("fit a guest without it");
     }
 
     #[test]
@@ -166,11 +202,13 @@ mod tests {
         // Device entries are matched by `Blob::kind` at restore, so a
         // device added or removed since does not affect the shape check.
         let snapshot = taken(16 << 20, 2, 3);
-        snapshot.fits(16 << 20, 2).expect("same count");
+        snapshot.fits(16 << 20, 2, false).expect("same count");
         taken(16 << 20, 2, 4)
-            .fits(16 << 20, 2)
+            .fits(16 << 20, 2, false)
             .expect("one device more");
-        taken(16 << 20, 2, 0).fits(16 << 20, 2).expect("no devices");
+        taken(16 << 20, 2, 0)
+            .fits(16 << 20, 2, false)
+            .expect("no devices");
     }
 
     #[test]
@@ -180,7 +218,7 @@ mod tests {
         let mut snapshot = taken(16 << 20, 2, 0);
         snapshot.processors.pop();
         assert!(matches!(
-            snapshot.fits(16 << 20, 2),
+            snapshot.fits(16 << 20, 2, false),
             Err(Error::SnapshotShape)
         ));
     }

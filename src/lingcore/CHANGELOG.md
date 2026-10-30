@@ -113,9 +113,12 @@
 - \[[#41](https://github.com/lingcage/lingcage/pull/41)\] Add `Hypervisor::supported_hyperv_cpuid`:
   the Hyper-V leaves a hypervisor supports for a guest.
 - \[[#41](https://github.com/lingcage/lingcage/pull/41)\] Add `Vcpu::enable_hyperv_synic`: the
-  Hyper-V synthetic interrupt controller of a vCPU, keeping its message and event pages on enable,
-  with its MSRs captured and restored. On hosts that enforce the leaves, MSRs and hypercalls outside
-  them fault in the guest.
+  Hyper-V synthetic interrupt controller of a vCPU, its MSRs are captured and restored.
+- \[[#41](https://github.com/lingcage/lingcage/pull/41)\] Add Hyper-V interface to x86_64 guest:
+  `Config::hyperv` and `--hyperv` offer a subset of the Hyper-V leaves the host supports in place of
+  the leaves of KVM, with no hypercalls and with the synthetic interrupt controller of each vCPU
+  enabled. A Linux guest loses KVM paravirtual features such as `kvm-clock`. A snapshot records it,
+  and one taken with another value is refused on restore.
 
 ### Changed
 

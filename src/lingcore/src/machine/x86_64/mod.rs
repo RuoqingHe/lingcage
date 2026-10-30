@@ -232,6 +232,8 @@ pub(in crate::machine) fn load(config: &Config, ram: &GuestRam) -> Result<Loaded
 /// Create the irqchip, then the vCPUs counted by `config` with their
 /// CPUID leaves from `hv`. `KVM_CREATE_IRQCHIP` fails once a vCPU
 /// exists. The rest wait in reset state for the INIT sent by kernel.
+/// With `Config::hyperv` the vCPUs offer the Hyper-V interface and have
+/// its synthetic interrupt controller enabled.
 pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
     hv: &H,
     vm: &H::Vm,
@@ -249,10 +251,21 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
             return Err(Error::PhysicalAddressWidth("RAM above the width"));
         }
     }
+    let hyperv = match config.hyperv {
+        true => Some(hv.supported_hyperv_cpuid()?),
+        false => None,
+    };
     let mut vcpus = Vec::with_capacity(usize::from(config.vcpus));
     for index in 0..config.vcpus {
         let mut vcpu = vm.create_vcpu(index)?;
-        vcpu.set_cpuid(&cpuid::for_vcpu(&host, index))?;
+        let mut leaves = cpuid::for_vcpu(&host, index);
+        if let Some(hyperv) = &hyperv {
+            leaves = cpuid::with_hyperv(leaves, hyperv);
+        }
+        vcpu.set_cpuid(&leaves)?;
+        if hyperv.is_some() {
+            vcpu.enable_hyperv_synic()?;
+        }
         vcpus.push(vcpu);
     }
     Ok(vcpus)
@@ -846,6 +859,61 @@ mod tests {
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]
     #[test]
+    fn test_hyperv_interface_offered_by_switch() {
+        // Guest sends the first byte of the signature in leaf 0x40000000,
+        // then turns on its synthetic interrupt controller through MSR
+        // `SCONTROL` and sends `y`. Without the controller the write
+        // faults and ends the run before `y`.
+        let program = [
+            0xb8, 0x00, 0x00, 0x00, 0x40, // mov eax, 0x40000000
+            0x0f, 0xa2, // cpuid
+            0x88, 0xd8, // mov al, bl
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xee, // out dx, al
+            0xb9, 0x80, 0x00, 0x00, 0x40, // mov ecx, 0x40000080
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x31, 0xd2, // xor edx, edx
+            0x0f, 0x30, // wrmsr
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xb0, 0x79, // mov al, 'y'
+            0xee, // out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        // "Linux KVM Hv" against "KVMKVMKVM".
+        for (hyperv, sent) in [(true, &b"Ly"[..]), (false, &b"K"[..])] {
+            let (exit, console) = run_on_ports("hyperv", &program, |config| {
+                config.hyperv = hyperv;
+            });
+            assert_eq!(exit, VmExit::Shutdown);
+            assert_eq!(console, sent, "guest with hyperv {hyperv}");
+        }
+
+        // A write of the reset MSR, not offered in the leaves, faults in
+        // the guest on a host enforcing them instead of resetting here.
+        let kvm = kvm_ioctls::Kvm::new().unwrap();
+        if kvm.check_extension_raw(u64::from(kvm_bindings::KVM_CAP_HYPERV_ENFORCE_CPUID)) > 0 {
+            const RESET_MSR: u32 = 0x4000_0003;
+            let [b0, b1, b2, b3] = RESET_MSR.to_le_bytes();
+            let reset = [
+                0xb9, b0, b1, b2, b3, // mov ecx, RESET_MSR
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                0x31, 0xd2, // xor edx, edx
+                0x0f, 0x30, // wrmsr
+                0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+                0xb0, 0x79, // mov al, 'y'
+                0xee, // out dx, al
+                0x0f, 0x0b, // ud2
+            ];
+            let (exit, console) = run_on_ports("hyperv-enforce", &reset, |config| {
+                config.hyperv = true;
+            });
+            assert_eq!(exit, VmExit::Shutdown);
+            assert!(console.is_empty(), "unoffered reset MSR faulted in guest");
+        }
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
     fn test_cpuid_reports_address_width_limit() {
         // Guest sends the physical address width of CPUID leaf 0x80000008.
         let program = [
@@ -1338,6 +1406,53 @@ mod tests {
 
         machine.stop().expect("stop");
         machine.wait().expect("wait");
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_capture_restored_with_same_hyperv() {
+        // A guest with the Hyper-V interface is captured, then restored onto
+        // a guest with it and refused by one without it.
+        use crate::boot::bzimage::tests::bzimage;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        /// `hlt` in a loop.
+        const IDLE: [u8; 3] = [0xf4, 0xeb, 0xfd];
+
+        let mut payload = vec![0u8; 0x200];
+        payload.extend_from_slice(&IDLE);
+        let image =
+            std::env::temp_dir().join(format!("lingcore-hyperv-restore-{}", std::process::id()));
+        std::fs::write(&image, bzimage(&payload)).expect("write the kernel image");
+        let config = |hyperv| Config {
+            vcpus: 1,
+            payload: Payload::Kernel {
+                image: image.clone(),
+                initrd: None,
+                cmdline: String::new(),
+            },
+            confine: None,
+            memory: 16 << 20,
+            hyperv,
+            ..Default::default()
+        };
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let mut machine = Machine::new(&hv, &config(true), Vec::new()).expect("assemble");
+        machine.start().expect("start the guest");
+        machine.pause().expect("pause the guest");
+        let snapshot = machine.capture().expect("capture");
+        machine.stop().expect("stop");
+        machine.wait().expect("wait");
+
+        let mut without = Machine::new(&hv, &config(false), Vec::new()).expect("assemble");
+        assert!(matches!(
+            without.restore(&snapshot),
+            Err(Error::SnapshotShape)
+        ));
+        let mut with = Machine::new(&hv, &config(true), Vec::new()).expect("assemble");
+        std::fs::remove_file(&image).expect("remove the kernel image");
+        with.restore(&snapshot)
+            .expect("restore onto a guest with it");
     }
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]

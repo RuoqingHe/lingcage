@@ -256,6 +256,7 @@ impl TemplateStore {
             confine: Some(Refusal::Trap),
             balloon: false,
             vfio: Vec::new(),
+            hyperv: false,
         };
         let mut machine = Machine::new(hv.core(), &config, sink).map_err(Error::Lingcore)?;
         machine.start().map_err(Error::Lingcore)?;

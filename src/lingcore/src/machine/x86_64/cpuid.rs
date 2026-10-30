@@ -68,6 +68,69 @@ const INITIAL_APIC_ID: u32 = 24;
 /// only probes the hypervisor leaves at 0x4000_0000 with it set.
 const HYPERVISOR_PRESENT: u32 = 1 << 31;
 
+/// First leaf of the interface of a hypervisor, KVM answers it with its
+/// own signature.
+const HYPERVISOR: u32 = 0x4000_0000;
+
+/// Last leaf the interface of a hypervisor may take.
+const HYPERVISOR_LAST: u32 = 0x4000_00ff;
+
+/// Last leaf of the Hyper-V interface offered to a guest. The leaves KVM
+/// reports from 0x4000_0080 on describe a debugger, and none is offered.
+const HYPERV_LAST: u32 = 0x4000_000a;
+
+/// `HYPERV_CPUID_FEATURES`, MSRs a guest may access in EAX, hypercalls
+/// it may issue in EBX and features in EDX.
+const HYPERV_FEATURES: u32 = 0x4000_0003;
+
+/// Leaf of the recommendations, EAX names the features a guest is
+/// recommended to use.
+const HYPERV_RECOMMENDATIONS: u32 = 0x4000_0004;
+
+/// Leaf of nested virtualization features, clear since enlightened VMCS
+/// is not recommended.
+const HYPERV_NESTED: u32 = 0x4000_000a;
+
+// Bits of the two leaves by their names in `include/hyperv/hvgdk_mini.h`.
+const HV_MSR_VP_RUNTIME_AVAILABLE: u32 = 1 << 0;
+const HV_MSR_TIME_REF_COUNT_AVAILABLE: u32 = 1 << 1;
+const HV_MSR_SYNIC_AVAILABLE: u32 = 1 << 2;
+const HV_MSR_SYNTIMER_AVAILABLE: u32 = 1 << 3;
+const HV_MSR_APIC_ACCESS_AVAILABLE: u32 = 1 << 4;
+const HV_MSR_HYPERCALL_AVAILABLE: u32 = 1 << 5;
+const HV_MSR_VP_INDEX_AVAILABLE: u32 = 1 << 6;
+const HV_MSR_REFERENCE_TSC_AVAILABLE: u32 = 1 << 9;
+const HV_X64_HYPERCALL_XMM_INPUT_AVAILABLE: u32 = 1 << 4;
+const HV_FEATURE_EXT_GVA_RANGES_FLUSH: u32 = 1 << 14;
+const HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED: u32 = 1 << 2;
+const HV_X64_APIC_ACCESS_RECOMMENDED: u32 = 1 << 3;
+const HV_X64_RELAXED_TIMING_RECOMMENDED: u32 = 1 << 5;
+const HV_DEPRECATING_AEOI_RECOMMENDED: u32 = 1 << 9;
+const HV_X64_CLUSTER_IPI_RECOMMENDED: u32 = 1 << 10;
+
+/// MSRs offered to a guest, EAX of `HYPERV_CPUID_FEATURES`. KVM serves
+/// each of them by itself. The reset and crash MSRs end in an exit this
+/// machine does not handle, so they are left out.
+const OFFERED_MSRS: u32 = HV_MSR_VP_RUNTIME_AVAILABLE
+    | HV_MSR_TIME_REF_COUNT_AVAILABLE
+    | HV_MSR_SYNIC_AVAILABLE
+    | HV_MSR_SYNTIMER_AVAILABLE
+    | HV_MSR_APIC_ACCESS_AVAILABLE
+    | HV_MSR_HYPERCALL_AVAILABLE
+    | HV_MSR_VP_INDEX_AVAILABLE
+    | HV_MSR_REFERENCE_TSC_AVAILABLE;
+
+/// Features offered to a guest, EDX of `HYPERV_CPUID_FEATURES`.
+const OFFERED_FEATURES: u32 =
+    HV_X64_HYPERCALL_XMM_INPUT_AVAILABLE | HV_FEATURE_EXT_GVA_RANGES_FLUSH;
+
+/// Recommendations given to a guest, EAX of `HYPERV_RECOMMENDATIONS`.
+const RECOMMENDED: u32 = HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED
+    | HV_X64_APIC_ACCESS_RECOMMENDED
+    | HV_X64_RELAXED_TIMING_RECOMMENDED
+    | HV_DEPRECATING_AEOI_RECOMMENDED
+    | HV_X64_CLUSTER_IPI_RECOMMENDED;
+
 /// Returns leaves of `host` with the APIC ID fields set to `index`, the
 /// low byte in leaf 1 and the full value in leaves 0xB, 0x1F and
 /// 0x8000001E, and with `HYPERVISOR_PRESENT` set in leaf 1 ECX. Other
@@ -91,9 +154,90 @@ pub fn for_vcpu(host: &[CpuidEntry], index: u16) -> Vec<CpuidEntry> {
         .collect()
 }
 
+/// Returns `leaves` of a vCPU with a subset of the Hyper-V leaves `host`
+/// reports in place of KVM leaves, so a Linux guest loses `kvm-clock`
+/// and other KVM features.
+pub fn with_hyperv(leaves: Vec<CpuidEntry>, host: &[CpuidEntry]) -> Vec<CpuidEntry> {
+    let mut leaves: Vec<CpuidEntry> = leaves
+        .into_iter()
+        .filter(|leaf| !(HYPERVISOR..=HYPERVISOR_LAST).contains(&leaf.function))
+        .collect();
+    for leaf in host {
+        if !(HYPERVISOR..=HYPERV_LAST).contains(&leaf.function) {
+            continue;
+        }
+        let mut leaf = *leaf;
+        match leaf.function {
+            // EAX is the last leaf of the interface.
+            HYPERVISOR => leaf.eax = leaf.eax.min(HYPERV_LAST),
+            HYPERV_FEATURES => {
+                leaf.eax &= OFFERED_MSRS;
+                // No hypercall is offered. Posting a message or signalling an
+                // event needs a host partition, and this machine has none.
+                leaf.ebx = 0;
+                leaf.edx &= OFFERED_FEATURES;
+            }
+            HYPERV_RECOMMENDATIONS => leaf.eax &= RECOMMENDED,
+            HYPERV_NESTED => {
+                leaf.eax = 0;
+                leaf.ebx = 0;
+                leaf.ecx = 0;
+                leaf.edx = 0;
+            }
+            _ => {}
+        }
+        leaves.push(leaf);
+    }
+    leaves
+}
+
 #[cfg(test)]
 mod tests {
     use crate::machine::x86_64::cpuid::*;
+
+    #[test]
+    fn test_hyperv_leaves_offer_filtered_subset() {
+        // Offer only the filtered subset, with the nested leaf clear.
+        const KVM_FEATURE: u32 = 0x4000_0001;
+        const DEBUGGER: u32 = 0x4000_0080;
+        let full = |function| CpuidEntry {
+            function,
+            eax: u32::MAX,
+            ebx: u32::MAX,
+            ecx: u32::MAX,
+            edx: u32::MAX,
+            ..Default::default()
+        };
+        let leaves = with_hyperv(
+            vec![full(KVM_FEATURE)],
+            &[
+                full(HYPERVISOR),
+                full(HYPERV_FEATURES),
+                full(HYPERV_RECOMMENDATIONS),
+                full(HYPERV_NESTED),
+                full(DEBUGGER),
+            ],
+        );
+        let at = |function| {
+            leaves
+                .iter()
+                .find(|leaf| leaf.function == function)
+                .copied()
+        };
+        assert_eq!(at(HYPERVISOR).unwrap().eax, HYPERV_LAST);
+        assert_eq!(at(KVM_FEATURE), None, "KVM leaf is replaced");
+        assert_eq!(at(DEBUGGER), None);
+        let features = at(HYPERV_FEATURES).unwrap();
+        assert_eq!(features.eax, OFFERED_MSRS);
+        assert_eq!(features.ebx, 0, "no hypercall is offered");
+        assert_eq!(features.edx, OFFERED_FEATURES);
+        assert_eq!(at(HYPERV_RECOMMENDATIONS).unwrap().eax, RECOMMENDED);
+        let nested = at(HYPERV_NESTED).unwrap();
+        assert_eq!(
+            (nested.eax, nested.ebx, nested.ecx, nested.edx),
+            (0, 0, 0, 0)
+        );
+    }
 
     #[test]
     fn test_physical_limit_preserves_linear_width() {
@@ -238,6 +382,114 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// Hyper-V leaves as a host with a 6.8 kernel reports them, fixed so
+    /// that the test does not depend on the machine it runs on.
+    fn hyperv_host() -> Vec<CpuidEntry> {
+        let leaf = |function, eax, ebx, ecx, edx| CpuidEntry {
+            function,
+            index: None,
+            eax,
+            ebx,
+            ecx,
+            edx,
+        };
+        vec![
+            // "Linux KVM Hv" in EBX, ECX and EDX.
+            leaf(
+                HYPERVISOR,
+                0x4000_0082,
+                0x756e_694c,
+                0x564b_2078,
+                0x7648_204d,
+            ),
+            leaf(0x4000_0001, 0x3123_7648, 0, 0, 0),
+            leaf(HYPERV_FEATURES, 0x0000_aaff, 0x0010_0830, 0, 0x0008_4d12),
+            leaf(HYPERV_RECOMMENDATIONS, 0x0004_0e2c, 0x0000_0fff, 0, 0),
+            leaf(0x4000_0005, 0x0000_1000, 0x0000_0040, 0, 0),
+            leaf(HYPERV_LAST, 0x000a_0000, 1, 0, 0),
+            leaf(0x4000_0080, 0, 0x756e_694c, 0x564b_2078, 0x7648_204d),
+            leaf(0x4000_0082, 2, 0, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn test_hyperv_leaves_replace_kvm_ones() {
+        // KVM answers `HYPERVISOR` with "KVMKVMKVM", and its features follow.
+        let mut host = host();
+        host.push(CpuidEntry {
+            function: HYPERVISOR,
+            eax: 0x4000_0001,
+            ebx: 0x4b4d_564b,
+            ..Default::default()
+        });
+        host.push(CpuidEntry {
+            function: 0x4000_0001,
+            eax: 0x0100_7afb,
+            ..Default::default()
+        });
+        let leaves = with_hyperv(for_vcpu(&host, 0), &hyperv_host());
+
+        let first: Vec<&CpuidEntry> = leaves
+            .iter()
+            .filter(|leaf| leaf.function == HYPERVISOR)
+            .collect();
+        assert_eq!(first.len(), 1, "two hypervisors answer the first leaf");
+        assert_eq!({ first[0].ebx }, 0x756e_694c, "signature is not of Hyper-V");
+        assert_eq!({ first[0].eax }, HYPERV_LAST, "leaf past the last is named");
+        assert!(
+            leaves.iter().all(|leaf| leaf.function != 0x4000_0080),
+            "leaf of the debugger is offered"
+        );
+        // Leaves outside of the interface stay as `for_vcpu` returned them.
+        assert!(leaves.iter().any(|leaf| leaf.function == FEATURES));
+        assert!(leaves.iter().any(|leaf| leaf.function == 0x8000_0008));
+    }
+
+    #[test]
+    fn test_hyperv_bits_held_by_host_and_list() {
+        let leaves = with_hyperv(Vec::new(), &hyperv_host());
+        let features = leaves
+            .iter()
+            .find(|leaf| leaf.function == HYPERV_FEATURES)
+            .expect("leaf");
+        // The host has each MSR offered, so no bit of the list is dropped.
+        assert_eq!({ features.eax }, OFFERED_MSRS);
+        assert_eq!({ features.ebx }, 0, "a hypercall is offered");
+        assert_eq!({ features.edx }, OFFERED_FEATURES);
+        let info = leaves
+            .iter()
+            .find(|leaf| leaf.function == HYPERV_RECOMMENDATIONS)
+            .expect("leaf");
+        assert_eq!({ info.eax }, RECOMMENDED);
+        // Spinlock retries in EBX are not a bit list, they stay.
+        assert_eq!({ info.ebx }, 0x0000_0fff);
+    }
+
+    #[test]
+    fn test_hyperv_bit_missing_on_host_dropped() {
+        // A host without the hypercall to flush the TLB of other vCPUs.
+        let mut host = hyperv_host();
+        for leaf in host.iter_mut() {
+            if leaf.function == HYPERV_RECOMMENDATIONS {
+                leaf.eax &= !HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED;
+            }
+        }
+        let leaves = with_hyperv(Vec::new(), &host);
+        let info = leaves
+            .iter()
+            .find(|leaf| leaf.function == HYPERV_RECOMMENDATIONS)
+            .expect("leaf");
+        assert_eq!(
+            info.eax & HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED,
+            0,
+            "guest is recommended a hypercall the host refuses"
+        );
+        assert_eq!(
+            { info.eax },
+            RECOMMENDED & !HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED
+        );
     }
 
     #[test]
