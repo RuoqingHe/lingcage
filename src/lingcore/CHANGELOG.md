@@ -119,6 +119,9 @@
   the leaves of KVM, with no hypercalls and with the synthetic interrupt controller of each vCPU
   enabled. A Linux guest loses KVM paravirtual features such as `kvm-clock`. A snapshot records it,
   and one taken with another value is refused on restore.
+- \[[#42](https://github.com/lingcage/lingcage/pull/42)\] Support reboot requested by the guest: the
+  guest is assembled again in the same process. Exit code 3 is left for a guest restored with no
+  kernel or firmware named.
 
 ### Changed
 

@@ -22,7 +22,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::{Duration, Instant};
 
-    use lingcore::console::Output;
+    use lingcore::console::{Backlog, Output};
     use lingcore::devices::Receive;
     use lingcore::devices::virtio::console::Reach;
     use lingcore::devices::virtio::net::stack::StackConfig;
@@ -37,6 +37,7 @@ mod imp {
         Switch, Transport, control,
     };
     use lingcore::seccomp::Refusal;
+    use log::info;
 
     /// Byte typed on the terminal to end the guest, `Ctrl-]`.
     const ESCAPE: u8 = 0x1d;
@@ -45,7 +46,8 @@ mod imp {
     const EXIT_USAGE: i32 = 1;
     /// Exit code for a failure on host side.
     const EXIT_FAILURE: i32 = 2;
-    /// Exit code for a reboot asked by guest, which is not served.
+    /// Exit code for a reboot asked by a guest restored with no kernel or
+    /// firmware named, so it can not be booted again.
     const EXIT_REBOOT: i32 = 3;
     /// Exit code if `--timeout` elapsed before guest powered off, same as
     /// `timeout(1)`.
@@ -367,8 +369,8 @@ mod imp {
         out.push_str(
             "\nlingcore --version prints the version.\n\nexit codes:\n  0    guest powered off, \
              or was ended from the terminal with Ctrl-]\n  1    usage error\n  2    failure on \
-             host side\n  3    guest asked for a reboot\n  124  --timeout elapsed\n  128+N ended \
-             by signal N\n",
+             host side\n  3    guest asked for a reboot with no kernel or firmware to boot it \
+             again\n  124  --timeout elapsed\n  128+N ended by signal N\n",
         );
         out
     }
@@ -1076,26 +1078,21 @@ mod imp {
     #[cfg(not(target_env = "gnu"))]
     fn keep_heap() {}
 
-    /// Boot the guest and attach its console, returns the exit code.
-    fn boot(parsed: &Parsed) -> Result<i32> {
-        let config = config_of(parsed)?;
-        let timeout = timeout_of(parsed)?;
-        log_to(parsed)?;
-        keep_heap();
-        let control = parsed.value("control").map(PathBuf::from);
-        let restore = parsed.value("restore").map(PathBuf::from);
-        let hv = KvmHv::new().map_err(lingcore::machine::Error::from)?;
-        // Writer thread gets a copy of stdout, so it does not hold the lock of
-        // `io::stdout()` while it waits.
-        let stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-        let output = Output::new(stdout)?;
-        let mut machine = match &restore {
+    /// Assemble the guest of `config`, over the capture in `restore` if one
+    /// is given, writing console output to `sink`.
+    fn assemble(
+        hv: &KvmHv,
+        config: &Config,
+        restore: Option<&PathBuf>,
+        sink: Backlog,
+    ) -> Result<Machine<KvmHv>> {
+        let machine = match restore {
             // A guest laid over a captured one shares pages of the image
             // until it writes to them.
             Some(from) => {
                 let image = File::open(from.join(control::MEMORY))
                     .map_err(|_| lingcore::machine::Error::Snapshot)?;
-                let mut machine = Machine::cloned(&hv, &config, output.backlog(), &image)?;
+                let mut machine = Machine::cloned(hv, config, sink, &image)?;
                 let document = File::open(from.join(control::DOCUMENT))
                     .map_err(|_| lingcore::machine::Error::Snapshot)?;
                 // The parser reads the document field by field, so a plain
@@ -1104,8 +1101,39 @@ mod imp {
                 machine.restore(&taken)?;
                 machine
             }
-            None => Machine::new(&hv, &config, output.backlog())?,
+            None => Machine::new(hv, config, sink)?,
         };
+        Ok(machine)
+    }
+
+    /// Boot the guest and attach its console, returns the exit code. A
+    /// guest asking for a reboot is assembled again over the same disks,
+    /// with RAM, devices and vCPUs as a first boot has them.
+    fn boot(parsed: &Parsed) -> Result<i32> {
+        let config = config_of(parsed)?;
+        let timeout = timeout_of(parsed)?;
+        log_to(parsed)?;
+        keep_heap();
+        let control = parsed.value("control").map(PathBuf::from);
+        let restore = parsed.value("restore").map(PathBuf::from);
+        // Diagnostics on a full stderr drop instead of stalling a boot.
+        let _quiet = no_wait();
+        let hv = KvmHv::new().map_err(lingcore::machine::Error::from)?;
+        // Writer thread gets a copy of stdout, so it does not hold the lock of
+        // `io::stdout()` while it waits.
+        let stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+        let output = Output::new(stdout)?;
+        let mut machine = assemble(&hv, &config, restore.as_ref(), output.backlog())?;
+        // A capture is spent once restored, so a reboot needs a kernel or a
+        // firmware to boot from.
+        let bootable = match &config.payload {
+            Payload::Kernel { image, .. } => !image.as_os_str().is_empty(),
+            Payload::Firmware { .. } => true,
+            _ => false,
+        };
+        // One deadline for the run, a guest rebooting in a loop still meets
+        // it.
+        let deadline = timeout.map(|within| Instant::now() + within);
         let orders = match &control {
             Some(at) => Some(control::listen(at).map_err(lingcore::machine::Error::Network)?),
             None => None,
@@ -1119,9 +1147,25 @@ mod imp {
             io::stdin().as_raw_fd(),
             terminal.is_tty(),
         );
-        let ended = drive(&mut machine, orders.as_ref(), &mut input, &signals, timeout);
-        // Guest threads have ended, so exit lines do not wait on stderr.
-        let _exit = no_wait();
+        let ended = loop {
+            let ended = drive(
+                &mut machine,
+                orders.as_ref(),
+                &mut input,
+                &signals,
+                deadline,
+            );
+            match ended {
+                Ok(Some(VmExit::Reboot)) if bootable => {}
+                other => break other,
+            }
+            info!("guest asked for a reboot, it is assembled again");
+            drop(machine);
+            machine = assemble(&hv, &config, None, output.backlog())?;
+            machine.start()?;
+            // Input follows the guest booted again.
+            input.console = machine.console();
+        };
         drop(output);
         drop(terminal);
         let ended = ended?;
@@ -1147,7 +1191,9 @@ mod imp {
         match exit {
             VmExit::Shutdown => 0,
             VmExit::Reboot => {
-                write_stderr("lingcore: guest asked for a reboot\n");
+                write_stderr(
+                    "lingcore: guest asked for a reboot, with no kernel or firmware named\n",
+                );
                 EXIT_REBOOT
             }
             other => {
@@ -1158,19 +1204,18 @@ mod imp {
     }
 
     /// Wait on the guest until it ends, serving orders, console input and
-    /// signals as they arrive. `None` once `timeout` ran out and the guest
+    /// signals as they arrive. `None` once `deadline` passed and the guest
     /// was stopped, `LostPage` once its template lost a page.
     fn drive(
         machine: &mut Machine<KvmHv>,
         orders: Option<&control::Orders>,
         input: &mut Input,
         signals: &OwnedFd,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<Option<VmExit>> {
         // Holding-thread diagnostics, such as serial input queue-full warnings,
         // do not stall the timeout loop on a full stderr.
         let _no_wait = no_wait();
-        let deadline = timeout.map(|within| Instant::now() + within);
         let mut waiting = Waiting::new();
         let mut ready = Vec::new();
         loop {
