@@ -5,13 +5,14 @@
 //! Virtio block device, section 5.2 of virtio 1.2.
 //!
 //! A request chain is made of a 16-byte header, data buffers and one
-//! writable status byte. Data may span several buffers.
+//! writable status byte. The driver can split the fields at any byte
+//! boundary (section 2.7.4.1).
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
-use crate::devices::virtio::queue::{Chain, Descriptor, Queue};
+use crate::devices::virtio::queue::{Descriptor, Queue};
 use crate::devices::virtio::{Device, Error, Result};
 use crate::mem::GuestRam;
 
@@ -20,7 +21,7 @@ const DEVICE_ID: u32 = 2;
 /// Sector size in bytes. Offsets and lengths are counted in sectors.
 const SECTOR: u64 = 512;
 /// Size of request header in bytes.
-const HEADER_SIZE: u32 = 16;
+const HEADER_SIZE: usize = 16;
 
 /// `VIRTIO_BLK_F_RO`, feature bit 5, the disk takes no writes.
 const FEATURE_RO: u64 = 1 << 5;
@@ -222,22 +223,31 @@ impl Device for Block {
     fn notify(&mut self, _index: u16, queue: &mut Queue, ram: &GuestRam) -> Result<()> {
         // Deadline is set again below if a request is held.
         self.due = None;
-        while let Some(chain) = queue.pop(ram)? {
-            let answer = answer_in(&chain).ok_or(Error::Request)?;
+        while let Some(mut chain) = queue.pop(ram)? {
+            // Trim our copy. A deferred request is read again from the ring.
+            let buffers = &mut chain.descriptors;
+            let answer = take_status(buffers).ok_or(Error::Request)?;
             // Request past the rate returns to the ring. Device wakes once
             // the bucket holds its cost.
             if let Some(throttle) = &mut self.throttle
-                && let Some(wait) = throttle.take(payload(&chain))
+                && let Some(wait) = throttle.take(payload(buffers))
             {
                 queue.undo_pop();
                 self.due = Some(Instant::now() + wait);
                 self.deferred += 1;
                 return Ok(());
             }
-            let (status, written) = self.serve(&chain, ram);
+            let (status, written) = self.serve(buffers, ram);
             ram.write(answer, &[status])
                 .map_err(|_| Error::Ring { gpa: answer })?;
-            queue.add_used(ram, chain.head, written + 1)?;
+            // The used length covers a contiguous prefix (virtio 1.2,
+            // 2.7.8.2). A failed read can leave a gap before the status.
+            let used = if status != OK && buffers.iter().any(|d| d.writable() && d.len != 0) {
+                written
+            } else {
+                written + 1
+            };
+            queue.add_used(ram, chain.head, used)?;
         }
         Ok(())
     }
@@ -251,11 +261,10 @@ impl Device for Block {
 impl Block {
     /// Serve one request. Returns the status byte and bytes written into
     /// guest RAM.
-    fn serve(&mut self, chain: &Chain, ram: &GuestRam) -> (u8, u32) {
-        let Some(header) = read_header(chain, ram) else {
+    fn serve(&mut self, data: &mut [Descriptor], ram: &GuestRam) -> (u8, u32) {
+        let Some(header) = take_header(data, ram) else {
             return (UNSUPPORTED, 0);
         };
-        let data = &chain.descriptors[1..chain.descriptors.len() - 1];
         match header.kind {
             REQUEST_IN => self.transfer(header.sector, data, ram, true),
             // A driver which took `F_RO` sends no write, and a write
@@ -281,13 +290,17 @@ impl Block {
         ram: &GuestRam,
         into_guest: bool,
     ) -> (u8, u32) {
-        // Buffer direction must match the request, and total length must be
-        // multiple of `SECTOR`.
-        if data.iter().any(|d| d.writable() != into_guest) {
-            return (UNSUPPORTED, 0);
+        // Skip buffers consumed by the header or status.
+        let data = data.iter().filter(|d| d.len != 0);
+        let mut length = 0u64;
+        for buffer in data.clone() {
+            if buffer.writable() != into_guest {
+                return (UNSUPPORTED, 0);
+            }
+            length += u64::from(buffer.len);
         }
-        let length: u64 = data.iter().map(|d| u64::from(d.len)).sum();
-        if !length.is_multiple_of(SECTOR) {
+        // The used length must fit the data and its status in a u32.
+        if length >= u64::from(u32::MAX) || !length.is_multiple_of(SECTOR) {
             return (UNSUPPORTED, 0);
         }
         let Some(end) = sector.checked_add(length / SECTOR) else {
@@ -308,7 +321,8 @@ impl Block {
             if into_guest {
                 match ram.fill_from(descriptor.addr, &mut self.disk, want) {
                     Ok(taken) if taken == want => moved += descriptor.len,
-                    _ => return (IOERR, moved),
+                    Ok(taken) => return (IOERR, moved + taken as u32),
+                    Err(_) => return (IOERR, moved),
                 }
             } else if ram.drain_to(descriptor.addr, &mut self.disk, want).is_err() {
                 return (IOERR, moved);
@@ -318,37 +332,43 @@ impl Block {
     }
 }
 
-/// Returns bytes a request moves, the buffers between header and status.
-fn payload(chain: &Chain) -> u64 {
-    chain.descriptors[1..chain.descriptors.len() - 1]
-        .iter()
-        .map(|d| u64::from(d.len))
-        .sum()
+/// Bytes to charge after reserving the status byte, before the header.
+fn payload(buffers: &[Descriptor]) -> u64 {
+    let bytes: u64 = buffers.iter().map(|d| u64::from(d.len)).sum();
+    bytes.saturating_sub(HEADER_SIZE as u64)
 }
 
-/// Returns address of the status byte, which is the writable and
-/// non-empty last descriptor of a chain with at least two descriptors.
-fn answer_in(chain: &Chain) -> Option<u64> {
-    let last = chain.descriptors.last()?;
-    if chain.descriptors.len() < 2 || !last.writable() || last.len == 0 {
+/// Reserve the final writable byte even if the transfer later fails.
+fn take_status(buffers: &mut [Descriptor]) -> Option<u64> {
+    let last = buffers.iter_mut().rfind(|d| d.len != 0)?;
+    if !last.writable() {
         return None;
     }
-    Some(last.addr)
+    last.len -= 1;
+    Some(last.addr + u64::from(last.len))
 }
 
-/// Read request header from the first descriptor, if it is readable and
-/// at least `HEADER_SIZE` long.
-fn read_header(chain: &Chain, ram: &GuestRam) -> Option<Header> {
-    let first = chain.descriptors.first()?;
-    if first.writable() || first.len < HEADER_SIZE {
-        return None;
+/// Read the first 16 bytes, leaving just the data in the descriptors.
+fn take_header(buffers: &mut [Descriptor], ram: &GuestRam) -> Option<Header> {
+    let mut bytes = [0; HEADER_SIZE];
+    let mut filled = 0;
+    for buffer in buffers.iter_mut().filter(|d| d.len != 0) {
+        if buffer.writable() {
+            return None;
+        }
+        let n = (buffer.len as usize).min(HEADER_SIZE - filled);
+        ram.read(buffer.addr, &mut bytes[filled..filled + n]).ok()?;
+        buffer.addr += n as u64;
+        buffer.len -= n as u32;
+        filled += n;
+        if filled == HEADER_SIZE {
+            return Some(Header {
+                kind: u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")),
+                sector: u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes")),
+            });
+        }
     }
-    let mut bytes = [0u8; 16];
-    ram.read(first.addr, &mut bytes).ok()?;
-    Some(Header {
-        kind: u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")),
-        sector: u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes")),
-    })
+    None
 }
 
 #[cfg(test)]
@@ -656,6 +676,75 @@ mod tests {
     }
 
     #[test]
+    fn test_write_header_and_sector_in_one_buffer() {
+        let ram = ram();
+        let mut queue = queue();
+        let mut block = disk().at_rate(Rate {
+            bytes: SECTOR,
+            requests: 0,
+        });
+        request(&ram, REQUEST_OUT, 4, &[], 0);
+        ram.write(HEADER_AT + 16, &[0x5a; SECTOR as usize]).unwrap();
+        ram.write(STATUS_AT, &[0xff]).unwrap();
+        describe(&ram, 0, HEADER_AT, 16 + SECTOR as u32, NEXT, 1);
+
+        block.notify(0, &mut queue, &ram).expect("write");
+
+        assert_eq!(status(&ram), OK);
+        assert_eq!(reported(&ram, 0), 1);
+        assert_eq!(sector_of(&mut block, 4), [0x5a; SECTOR as usize]);
+        assert_eq!(sector_of(&mut block, 3), [3; SECTOR as usize]);
+        assert_eq!(sector_of(&mut block, 5), [5; SECTOR as usize]);
+
+        // The shared buffer used the whole bucket.
+        request(&ram, REQUEST_IN, 4, &[(SECTOR as u32, true)], 1);
+        block.notify(0, &mut queue, &ram).expect("read");
+        assert_eq!(queue.cursors(), (1, 1));
+    }
+
+    #[test]
+    fn test_read_split_header_and_status_after_data() {
+        let ram = ram();
+        let mut queue = queue();
+        let mut block = disk();
+
+        // Put the sector field in a separate buffer. The status byte
+        // shares the final buffer with the data.
+        request(&ram, REQUEST_IN, 6, &[], 0);
+        ram.write(HEADER_AT + 64, &6u64.to_le_bytes()).unwrap();
+        ram.write(HEADER_AT + 8, &[0xff; 8]).unwrap();
+        describe(&ram, 0, HEADER_AT, 8, NEXT, 1);
+        describe(&ram, 1, HEADER_AT + 64, 8, NEXT, 2);
+        describe(&ram, 2, DATA_AT, SECTOR as u32 + 1, WRITE, 0);
+        ram.write(DATA_AT + SECTOR, &[0xff]).unwrap();
+
+        block.notify(0, &mut queue, &ram).expect("read");
+
+        let mut data = [0; SECTOR as usize + 1];
+        ram.read(DATA_AT, &mut data).unwrap();
+        assert_eq!(reported(&ram, 0), SECTOR as u32 + 1);
+        assert_eq!(&data[..SECTOR as usize], &[6; SECTOR as usize]);
+        assert_eq!(data[SECTOR as usize], OK);
+    }
+
+    #[test]
+    fn test_refused_read_leaves_data_before_status_intact() {
+        let ram = ram();
+        let mut block = disk();
+        request(&ram, REQUEST_IN, SECTORS, &[], 0);
+        describe(&ram, 1, DATA_AT, SECTOR as u32 + 1, WRITE, 0);
+        let mut bytes = [0xa5; SECTOR as usize + 1];
+        ram.write(DATA_AT, &bytes).unwrap();
+
+        block.notify(0, &mut queue(), &ram).expect("read");
+
+        ram.read(DATA_AT, &mut bytes).unwrap();
+        assert_eq!(bytes[SECTOR as usize], IOERR);
+        assert_eq!(&bytes[..SECTOR as usize], &[0xa5; SECTOR as usize]);
+        assert_eq!(reported(&ram, 0), 0);
+    }
+
+    #[test]
     fn test_read_only_disk_refuses_writes() {
         let ram = ram();
         let mut queue = queue();
@@ -669,6 +758,7 @@ mod tests {
         block.notify(0, &mut queue, &ram).expect("notify");
 
         assert_eq!(status(&ram), IOERR);
+        assert_eq!(reported(&ram, 0), 1);
         // Sector 5 still holds what the disk was filled with.
         assert_eq!(sector_of(&mut block, 5), vec![5u8; SECTOR as usize]);
     }
@@ -763,6 +853,24 @@ mod tests {
     }
 
     #[test]
+    fn test_partial_read_reports_written_prefix() {
+        let ram = ram();
+        let mut block = disk();
+        block.disk.set_len(3 * SECTOR + 42).unwrap();
+        ram.write(DATA_AT, &[0xa5; SECTOR as usize]).unwrap();
+        request(&ram, REQUEST_IN, 3, &[(SECTOR as u32, true)], 0);
+
+        block.notify(0, &mut queue(), &ram).expect("read");
+
+        let mut bytes = [0; 43];
+        ram.read(DATA_AT, &mut bytes).unwrap();
+        assert_eq!(&bytes[..42], &[3; 42]);
+        assert_eq!(bytes[42], 0xa5);
+        assert_eq!(status(&ram), IOERR);
+        assert_eq!(reported(&ram, 0), 42);
+    }
+
+    #[test]
     fn test_reject_partial_sector() {
         let ram = ram();
         let mut queue = queue();
@@ -799,7 +907,7 @@ mod tests {
         request(&ram, 0xdead, 0, &[(SECTOR as u32, true)], 0);
         block.notify(0, &mut queue, &ram).expect("notify");
         assert_eq!(status(&ram), UNSUPPORTED);
-        assert_eq!(reported(&ram, 0), 1, "unsupported request moved bytes");
+        assert_eq!(reported(&ram, 0), 0, "unsupported request moved bytes");
     }
 
     #[test]

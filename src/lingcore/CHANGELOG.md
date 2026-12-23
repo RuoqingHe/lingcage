@@ -201,3 +201,6 @@
   vectors enabled.
 - \[[#47](https://github.com/lingcage/lingcage/pull/47)\] Count only MMIO virtio devices against
   `VIRTIO_DEVICES`, so devices on the PCI bus no longer count against it.
+- \[[#50](https://github.com/lingcage/lingcage/pull/50)\] Fix block requests split across
+  descriptors: header, data and status are read and written across the chain, and a short read
+  reports only the bytes actually written.
