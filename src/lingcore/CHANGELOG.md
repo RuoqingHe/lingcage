@@ -204,3 +204,6 @@
 - \[[#50](https://github.com/lingcage/lingcage/pull/50)\] Fix block requests split across
   descriptors: header, data and status are read and written across the chain, and a short read
   reports only the bytes actually written.
+- \[[#51](https://github.com/lingcage/lingcage/pull/51)\] Fix MMIO shared memory region registers
+  reading zero: an absent region reports all ones, so Linux mounts a virtio-fs share on the MMIO
+  transport.

@@ -54,6 +54,11 @@ const QUEUE_AVAIL_LOW: u64 = 0x090;
 const QUEUE_AVAIL_HIGH: u64 = 0x094;
 const QUEUE_USED_LOW: u64 = 0x0a0;
 const QUEUE_USED_HIGH: u64 = 0x0a4;
+// Length and base of the shared memory region selected at `0x0ac`.
+const SHM_LEN_LOW: u64 = 0x0b0;
+const SHM_LEN_HIGH: u64 = 0x0b4;
+const SHM_BASE_LOW: u64 = 0x0b8;
+const SHM_BASE_HIGH: u64 = 0x0bc;
 const CONFIG_GENERATION: u64 = 0x0fc;
 /// Start of device configuration space.
 const CONFIG: u64 = 0x100;
@@ -140,6 +145,11 @@ impl Transport {
             ),
             INTERRUPT_STATUS => self.interrupt_status,
             STATUS => self.core.status,
+            // No device has a shared memory region, and section 4.2.2 has a
+            // region which does not exist read as all ones. A driver takes
+            // any other length for a region: virtio-fs of Linux then asks
+            // for a window at address zero and fails its probe.
+            SHM_LEN_LOW | SHM_LEN_HIGH | SHM_BASE_LOW | SHM_BASE_HIGH => u32::MAX,
             // Bumped by a restore changing configuration, so generation read
             // before and after a read of configuration differs.
             CONFIG_GENERATION => self.core.config_generation,
@@ -478,6 +488,24 @@ mod tests {
         // Configuration space starts at `CONFIG`, backend reads it from
         // offset zero.
         assert_eq!(BusDevice::read(&mut mmio, CONFIG + 3, 1), 0xc3);
+    }
+
+    #[test]
+    fn test_no_shared_memory_region() {
+        // A driver selects a region and reads its length, all ones means
+        // there is none (`vm_get_shm_region` in `virtio_mmio.c`).
+        const SHM_SEL: u64 = 0x0ac;
+        let line = Counter(Arc::new(AtomicUsize::new(0)));
+        let mut mmio = transport(&line);
+        for region in [0, 1, 255] {
+            set(&mut mmio, SHM_SEL, region);
+            let len = u64::from(reg(&mut mmio, SHM_LEN_LOW))
+                | u64::from(reg(&mut mmio, SHM_LEN_HIGH)) << 32;
+            assert_eq!(len, u64::MAX, "region {region} reads as one which exists");
+            let base = u64::from(reg(&mut mmio, SHM_BASE_LOW))
+                | u64::from(reg(&mut mmio, SHM_BASE_HIGH)) << 32;
+            assert_eq!(base, u64::MAX, "region {region} has a base");
+        }
     }
 
     #[test]
