@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0
+
 ### Added
 
 - \[[#4](https://github.com/lingcage/lingcage/pull/4)\] Add read-only disks: take `:ro` on `--disk`,

@@ -58,7 +58,7 @@ Add `lingcore` to your host program with `machine` and `kvm` features enabled:
 
 ```toml
 [dependencies]
-lingcore = { version = "0.2", features = ["machine", "kvm"] }
+lingcore = { version = "0.3", features = ["machine", "kvm"] }
 ```
 
 Library usage and the `lingcore` binary are described in
@@ -70,7 +70,7 @@ Add `lingcage` to your host program with the `sandbox` feature enabled:
 
 ```toml
 [dependencies]
-lingcage = { version = "0.2", features = ["sandbox"] }
+lingcage = { version = "0.3", features = ["sandbox"] }
 ```
 
 Library usage and the `lingcage` binary are described in
